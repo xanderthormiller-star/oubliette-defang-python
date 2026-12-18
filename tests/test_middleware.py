@@ -558,6 +558,7 @@ def test_missing_authorization_shunts_with_sisu_tenant_key_header() -> None:
     assert _parse_strict_rfc8259(resp.text)["status"] == "ok"
     assert captured["url"] == "https://sandbox.getoubliette.com/api/v1/partner/data"
     assert captured["headers"].get("x-sisu-tenant-key") == TENANT_KEY
+    assert captured["headers"].get("x-sisu-plugin") == "python-sdk"
     assert "x-2kket-tenant-key" not in captured["headers"]
     assert captured["headers"].get("x-oubliette-shunt-reason") == "missing_authorization"
     assert calls == []

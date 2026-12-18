@@ -78,6 +78,22 @@ app.add_middleware(OublietteDefangMiddleware, config=config)
 - **`lure_paths`**: Segment-aware trap prefixes that always silently shunt (`200 OK`) on missing or invalid credentials.
 - **`auth_401_on_expired`** (default `True`): Returns `401 Unauthorized` with a `WWW-Authenticate: Bearer` challenge when an invalid or expired token hits a non-lure route. Set to `False` to silently shunt all auth failures.
 
+## How to View Your Live GUI Dashboard
+
+1. **Hosted Sandbox Dashboard**: Open your tenant-scoped live GUI in a browser at:
+   ```text
+   https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>
+   ```
+   Make sure `tenant_key` (or `SISU_TENANT_KEY`) is configured so shunted requests forward `X-SiSu-Tenant-Key` and `X-SiSu-Plugin: python-sdk` to the sandbox.
+2. **Raw Telemetry JSON Polling**: Query the `/telemetry` endpoint directly (with your `X-SiSu-Tenant-Key` header or `?tenant=<YOUR_SISU_TENANT_KEY>`) to inspect live metrics and JSON telemetry feeds:
+   ```bash
+   curl -s -H "X-SiSu-Tenant-Key: <YOUR_SISU_TENANT_KEY>" https://sandbox.getoubliette.com/telemetry
+   ```
+3. **Local Development Dashboard**: When running the local Oubliette sandbox or ASGI app locally on port `8000`, open:
+   ```text
+   http://localhost:8000/dashboard
+   ```
+
 ## Compatibility
 
 - Python `>=3.10`

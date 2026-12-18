@@ -1293,6 +1293,7 @@ class OublietteDefangMiddleware:
             forward_headers["x-sisu-tenant-key"] = resolved_tenant
         else:
             forward_headers.pop("x-sisu-tenant-key", None)
+        forward_headers["x-sisu-plugin"] = "python-sdk"
         forward_headers["x-oubliette-shunt-reason"] = shunt_reason
 
         body = b""
