@@ -110,7 +110,7 @@ def test_default_mode_is_shadow_log_only_and_strips_oubliette_headers() -> None:
         assert cfg.resolve_mode() == "shadow-log-only"
         assert DEFAULT_DECOY_EXECUTION == "edge-local"
         assert cfg.resolve_decoy_execution() == "edge-local"
-        assert SDK_VERSION == "1.5.0"
+        assert SDK_VERSION == "1.6.0"
 
     app, calls = _build_app()
     mw = OublietteDefangMiddleware(app, config=OublietteConfig(authorized_tokens=["tok-1"]))

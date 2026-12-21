@@ -2,6 +2,12 @@
 
 Drop-in ASGI defensive shunt middleware for **FastAPI, Starlette, Litestar, and Django ASGI** backed by **SiSu Oubliette** (`https://sandbox.getoubliette.com`). Approved agents reach your API; rogue agents receive an ordinary `200 OK` and are diverted into a deterministic tar pit they cannot escape, so they never learn they were caught.
 
+## What's New in v1.6.0
+
+- **Dual-Horizon Schema Profiles (`schema_profile`)**: Configure `schema_profile` (`generic-api`, `catalog`, `ledger`, `metrics-series`) on `OublietteConfig` or via `OUBLIETTE_SCHEMA_PROFILE`, and forward `X-SiSu-Schema-Profile` when `decoy_execution="remote"`.
+- **Fluent Edge-Local Decoys**: Generates schema-valid, low-perplexity JSON records with deterministic cursor-seeded multi-page coherence and zero `NaN`/`Infinity`/`paradox`/`rgp_data_matrix`/`pqc_4096`/`depth=infinite` tokens.
+- **Cryptographic Provenance Canaries (`canary_enabled`, `canary_secret`)**: Embeds per-tenant HMAC-SHA256 `acct_ref` and `trace_code` identifiers (analytical false-positive bound `2^-48`) and ships `oubliette_defang.canary.verify_canary(...)` plus the `oubliette-verify-canary` CLI entrypoint.
+
 ## What's New in v1.5.0
 
 - **Zero Predictable Auth Defaults**: Removed `tok_auto_*` bootstrap token generation. If `AUTHORIZED_TOKENS` is empty or unset while `OUBLIETTE_MODE=api-closed`, the middleware fails safe into `"shadow-log-only"` with a single deduplicated `oubliette_unconfigured_auth_tokens` warning.
@@ -78,6 +84,26 @@ config = OublietteConfig(
 app.add_middleware(OublietteDefangMiddleware, config=config)
 ```
 
+## Canary Verifier CLI (`oubliette-verify-canary`)
+
+Verify whether leaked text, model outputs, or RAG corpora contain your tenant's cryptographic provenance canaries:
+
+```bash
+oubliette-verify-canary \
+  --tenant-id "<YOUR_SISU_TENANT_ID>" \
+  --secret "$SISU_CANARY_SECRET" \
+  --file scraped_corpus.jsonl
+```
+
+Or in Python:
+
+```python
+from oubliette_defang import verify_canary
+
+result = verify_canary(secret="your-canary-secret", tenant_id="your-tenant-id", text=model_output)
+# {"matched": True, "matched_canaries": ["acct_0001_..."], "false_positive_bound_str": "2^-48", ...}
+```
+
 ## Developer Quota & Live Telemetry Dashboard
 
 - **Developer Tier Quota**: **50,000** hits/month free tier via `POST https://sandbox.getoubliette.com/api/v1/developer/keys`.
@@ -107,4 +133,4 @@ Cloudflare AI Labyrinth targets passive web scrapers by injecting hidden, nofoll
 
 ## Support & Feedback
 
-For feedback, suggestions, and help, please email [XanderThor@sisuworldwide.com](mailto:XanderThor@sisuworldwide.com).
+For any comments, suggestions or help, please email xanderthor@sisuworldwide.com.

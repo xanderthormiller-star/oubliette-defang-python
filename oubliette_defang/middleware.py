@@ -43,6 +43,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from .canary import generate_canary_id
+
 try:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 except ImportError:  # pragma: no cover - fallback when only ASGI stdlib types are needed
@@ -52,12 +54,20 @@ except ImportError:  # pragma: no cover - fallback when only ASGI stdlib types a
     Send = Callable[[Message], Awaitable[None]]  # type: ignore[misc]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]  # type: ignore[misc]
 
-SDK_VERSION = "1.5.0"
+SDK_VERSION = "1.6.0"
 DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com"
 DEFAULT_TENANT_KEY = ""
 DEFAULT_SANDBOX_TIMEOUT_SECONDS = 4.5
 DEFAULT_MODE = "shadow-log-only"
 VALID_MODES: Tuple[str, ...] = ("shadow-log-only", "api-closed", "web-selective")
+DEFAULT_SCHEMA_PROFILE = "generic-api"
+VALID_SCHEMA_PROFILES: Tuple[str, ...] = (
+    "generic-api",
+    "catalog",
+    "ledger",
+    "metrics-series",
+)
+DEFAULT_DRIFT_STRENGTH = 0.25
 DEFAULT_PROTECTED_PATH_PREFIXES: Tuple[str, ...] = ("/api/",)
 DEFAULT_DECOY_EXECUTION = "edge-local"
 VALID_DECOY_EXECUTIONS: Tuple[str, ...] = ("edge-local", "remote")
@@ -472,9 +482,17 @@ class _ShuntTokenBucket:
             return False
 
 
+def normalize_schema_profile(raw_profile: Optional[str]) -> str:
+    """Normalize schema profile into one of generic-api, catalog, ledger, metrics-series."""
+    cleaned = (raw_profile or "").strip().lower()
+    if cleaned in VALID_SCHEMA_PROFILES:
+        return cleaned
+    return DEFAULT_SCHEMA_PROFILE
+
+
 @dataclass
 class OublietteConfig:
-    """Configuration for OublietteDefangMiddleware (SiSu Oubliette v1.5.0)."""
+    """Configuration for OublietteDefangMiddleware (SiSu Oubliette v1.6.0)."""
 
     expected_token: Optional[str] = None
     authorized_token: Optional[str] = None
@@ -501,6 +519,10 @@ class OublietteConfig:
     cf_access_client_secret: Optional[str] = None
     cf_access_required_aud: Optional[str] = None
     ingest_secret: Optional[str] = None
+    schema_profile: Optional[str] = None
+    canary_enabled: bool = True
+    canary_secret: Optional[str] = None
+    drift_strength: Optional[float] = None
 
     def resolve_host_seed(self, host: Optional[str] = None) -> str:
         explicit_seed = _normalize_host_seed(self.host_seed)
@@ -676,6 +698,44 @@ class OublietteConfig:
             if env_val:
                 return env_val
         return _DEFAULT_CURSOR_SECRET
+
+    def resolve_schema_profile(self) -> str:
+        if isinstance(self.schema_profile, str) and self.schema_profile.strip():
+            return normalize_schema_profile(self.schema_profile)
+        for env_name in ("OUBLIETTE_SCHEMA_PROFILE", "SISU_SCHEMA_PROFILE"):
+            env_val = os.getenv(env_name, "").strip()
+            if env_val:
+                return normalize_schema_profile(env_val)
+        return DEFAULT_SCHEMA_PROFILE
+
+    def resolve_canary_enabled(self) -> bool:
+        return bool(self.canary_enabled)
+
+    def resolve_canary_secret(self, host: Optional[str] = None) -> str:
+        if isinstance(self.canary_secret, str) and self.canary_secret.strip():
+            return self.canary_secret.strip()
+        env_val = os.getenv("SISU_CANARY_SECRET", "").strip()
+        if env_val:
+            return env_val
+        return self.resolve_cursor_secret(host=host)
+
+    def resolve_drift_strength(self) -> float:
+        if self.drift_strength is not None:
+            try:
+                val = float(self.drift_strength)
+                if math.isfinite(val):
+                    return max(0.0, min(0.5, val))
+            except (TypeError, ValueError):
+                pass
+        env_val = os.getenv("DRIFT_STRENGTH", "").strip()
+        if env_val:
+            try:
+                val = float(env_val)
+                if math.isfinite(val):
+                    return max(0.0, min(0.5, val))
+            except ValueError:
+                pass
+        return DEFAULT_DRIFT_STRENGTH
 
 
 def constant_time_secret_equals(provided: str, expected: str) -> bool:
@@ -977,6 +1037,164 @@ def build_neutral_paginated_fallback(
     }
 
 
+def _dh_unit_float(digest: bytes, offset: int) -> float:
+    return int.from_bytes(digest[offset : offset + 4], "big") / 4294967295.0
+
+
+def _dh_apply_drift(base_value: float, digest: bytes, offset: int, drift_strength: float) -> float:
+    if drift_strength <= 0.0:
+        return round(base_value, 4)
+    signed = (_dh_unit_float(digest, offset) * 2.0) - 1.0
+    drifted = base_value * (1.0 + signed * drift_strength)
+    return round(drifted, 4) if math.isfinite(drifted) else round(base_value, 4)
+
+
+def _build_profile_decoy_payload(
+    profile: str,
+    clean_path: str,
+    state: StickyCursorState,
+    cursor_token: str,
+    next_url: str,
+    h_base: str,
+    top_ts_iso: str,
+    item_timestamps: List[str],
+    count: int,
+    start_offset: int,
+    tenant_id: str,
+    canary_enabled: bool,
+    canary_secret: Optional[str],
+    drift_strength: float,
+) -> Dict[str, Any]:
+    items: List[Dict[str, Any]] = []
+    eff_tenant = tenant_id or "default"
+    eff_drift = max(0.0, min(0.5, float(drift_strength)))
+    cat_list = ("compute-nodes", "edge-routing", "object-storage", "telemetry-ingest", "identity-vault")
+    adj_list = ("Managed", "Dedicated", "Regional", "Enterprise", "Elastic")
+    noun_list = ("Gateway Tier", "Relay Cluster", "Archive Bucket", "Audit Stream", "Session Broker")
+    currencies = ("USD", "EUR", "GBP")
+    statuses = ("settled", "cleared", "reconciled")
+    metrics = ("api.gateway.latency", "edge.cache.hit_latency", "auth.token.verify_time", "ingest.pipeline.flush")
+
+    for idx in range(count):
+        seq = start_offset + idx + 1
+        d = hashlib.sha256(
+            f"dh:{eff_tenant}:{state.session_id}:{state.page}:{idx}:{profile}:{clean_path}".encode("utf-8")
+        ).digest()
+        if canary_enabled:
+            acct_ref = generate_canary_id(canary_secret, eff_tenant, "acct", seq)
+            trace_code = generate_canary_id(canary_secret, eff_tenant, "trc", seq)
+        else:
+            acct_ref = f"acct_{seq:04x}_{d[:6].hex()}"
+            trace_code = f"trc_{seq:04x}_{d[6:12].hex()}"
+
+        if profile == "catalog":
+            cat_idx = d[0] % len(cat_list)
+            if eff_drift >= 0.15 and (d[1] % 5 == 0):
+                cat_idx = (cat_idx + 1) % len(cat_list)
+            list_price = round(24.0 + _dh_unit_float(d, 2) * 420.0, 2)
+            discount_pct = round(_dh_unit_float(d, 6) * 25.0, 2)
+            net_price = round(max(0.01, _dh_apply_drift(list_price * (1.0 - discount_pct / 100.0), d, 10, eff_drift)), 2)
+            items.append(
+                {
+                    "sku": f"SKU-{seq:05d}",
+                    "title": f"{adj_list[d[15] % len(adj_list)]} {noun_list[d[16] % len(noun_list)]}",
+                    "category": cat_list[cat_idx],
+                    "currency": "USD",
+                    "list_price": list_price,
+                    "discount_pct": discount_pct,
+                    "net_price": net_price,
+                    "stock_level": int(15 + (d[14] % 480)),
+                    "warehouse_region": state.region,
+                    "updated_at": item_timestamps[idx],
+                    "acct_ref": acct_ref,
+                    "trace_code": trace_code,
+                }
+            )
+        elif profile == "ledger":
+            gross = round(120.0 + _dh_unit_float(d, 2) * 4800.0, 2)
+            fee_rate = 0.015 + _dh_unit_float(d, 6) * 0.02
+            fee_amount = round(max(0.0, _dh_apply_drift(gross * fee_rate, d, 10, eff_drift)), 2)
+            items.append(
+                {
+                    "entry_id": f"ldg_{d[:6].hex()}",
+                    "sequence": seq,
+                    "account_code": f"GL-{4000 + (d[14] % 900)}",
+                    "currency": currencies[d[15] % len(currencies)],
+                    "gross_amount": gross,
+                    "fee_amount": fee_amount,
+                    "net_amount": round(max(0.0, gross - fee_amount), 2),
+                    "settlement_status": statuses[d[16] % len(statuses)],
+                    "region": state.region,
+                    "posted_at": item_timestamps[idx],
+                    "acct_ref": acct_ref,
+                    "trace_code": trace_code,
+                }
+            )
+        elif profile == "metrics-series":
+            p50 = round(8.0 + _dh_unit_float(d, 2) * 35.0, 2)
+            p95 = round(max(p50, _dh_apply_drift(p50 * 2.1, d, 6, eff_drift)), 2)
+            p99 = round(max(p95, _dh_apply_drift(p95 * 1.35, d, 10, eff_drift)), 2)
+            err_rate = round(max(0.0, min(1.0, _dh_apply_drift(0.004 + _dh_unit_float(d, 14) * 0.01, d, 18, eff_drift))), 5)
+            items.append(
+                {
+                    "series_id": f"ser_{d[:6].hex()}",
+                    "sequence": seq,
+                    "metric_name": metrics[d[22] % len(metrics)],
+                    "unit": "ms",
+                    "window_sec": 60,
+                    "p50_ms": p50,
+                    "p95_ms": p95,
+                    "p99_ms": p99,
+                    "error_rate": err_rate,
+                    "region": state.region,
+                    "sampled_at": item_timestamps[idx],
+                    "acct_ref": acct_ref,
+                    "trace_code": trace_code,
+                }
+            )
+        else:
+            unit_price = round(18.0 + _dh_unit_float(d, 2) * 250.0, 2)
+            tax_rate = round(0.05 + _dh_unit_float(d, 6) * 0.08, 4)
+            total_amount = round(max(0.01, _dh_apply_drift(unit_price * (1.0 + tax_rate), d, 10, eff_drift)), 2)
+            items.append(
+                {
+                    "id": f"rec_{d[:6].hex()}",
+                    "code": f"REC-{seq:04d}",
+                    "sequence": seq,
+                    "status": "active" if (d[18] % 7) else "pending_review",
+                    "unit_price": unit_price,
+                    "tax_rate": tax_rate,
+                    "total_amount": total_amount,
+                    "region": state.region,
+                    "updated_at": item_timestamps[idx],
+                    "acct_ref": acct_ref,
+                    "trace_code": trace_code,
+                }
+            )
+
+    key_map = {
+        "generic-api": "records",
+        "catalog": "items",
+        "ledger": "entries",
+        "metrics-series": "series",
+    }
+    return {
+        "status": "ok",
+        "request_id": f"req_{h_base[:16]}",
+        "schema_profile": profile,
+        "region": state.region,
+        "generated_at": top_ts_iso,
+        key_map[profile]: items,
+        "pagination": {
+            "page": state.page,
+            "page_size": count,
+            "has_more": True,
+            "next_page_token": cursor_token,
+            "next_url": next_url,
+        },
+    }
+
+
 def build_polymorphic_decoy_payload(
     request_path: str = "/",
     session_seed: Optional[str] = None,
@@ -984,6 +1202,11 @@ def build_polymorphic_decoy_payload(
     secret: Optional[str] = None,
     cursor: Optional[str] = None,
     host: Optional[str] = None,
+    schema_profile: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    canary_enabled: bool = True,
+    canary_secret: Optional[str] = None,
+    drift_strength: float = DEFAULT_DRIFT_STRENGTH,
 ) -> Dict[str, Any]:
     """Build a strict RFC-8259 polymorphic business-domain JSON decoy payload (3 sticky schemas)."""
     _ = step
@@ -1021,6 +1244,28 @@ def build_polymorphic_decoy_payload(
         running_ts_ms = max(1_000_000_000_000, running_ts_ms - item_delta_ms)
         item_timestamps.append(_format_utc_iso_ms(running_ts_ms))
 
+    if schema_profile is not None:
+        norm_profile = normalize_schema_profile(schema_profile)
+        return _build_profile_decoy_payload(
+            profile=norm_profile,
+            clean_path=clean_path,
+            state=state,
+            cursor_token=cursor_token,
+            next_url=next_url,
+            h_base=h_base,
+            top_ts_iso=top_ts_iso,
+            item_timestamps=item_timestamps,
+            count=count,
+            start_offset=start_offset,
+            tenant_id=tenant_id or "default",
+            canary_enabled=canary_enabled,
+            canary_secret=canary_secret if canary_secret is not None else secret,
+            drift_strength=drift_strength,
+        )
+
+    eff_tenant = tenant_id or "default"
+    eff_canary_secret = canary_secret if canary_secret is not None else secret
+
     if state.schema_idx == 0:
         records: List[Dict[str, Any]] = []
         for idx in range(count):
@@ -1028,17 +1273,19 @@ def build_polymorphic_decoy_payload(
             hi = hashlib.sha256(
                 f"rec:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
             ).hexdigest()
-            records.append(
-                {
-                    "id": f"rec_{hi[:12]}",
-                    "code": f"{code_prefix}-{seq:04d}",
-                    "sequence": seq,
-                    "resource": path_slug,
-                    "region": state.region,
-                    "updated_at": item_timestamps[idx],
-                    "checksum": hi[16:32],
-                }
-            )
+            rec_obj: Dict[str, Any] = {
+                "id": f"rec_{hi[:12]}",
+                "code": f"{code_prefix}-{seq:04d}",
+                "sequence": seq,
+                "resource": path_slug,
+                "region": state.region,
+                "updated_at": item_timestamps[idx],
+                "checksum": hi[16:32],
+            }
+            if canary_enabled:
+                rec_obj["acct_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "acct", seq)
+                rec_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
+            records.append(rec_obj)
         return {
             "status": "ok",
             "request_id": f"req_{h_base[:16]}",
@@ -1063,16 +1310,18 @@ def build_polymorphic_decoy_payload(
             hi = hashlib.sha256(
                 f"itm:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
             ).hexdigest()
-            items.append(
-                {
-                    "item_id": f"itm_{hi[:12]}",
-                    "stream": path_slug,
-                    "sequence": base_seq + seq - 1,
-                    "region": state.region,
-                    "recorded_at": item_timestamps[idx],
-                    "digest": hi[12:28],
-                }
-            )
+            item_obj: Dict[str, Any] = {
+                "item_id": f"itm_{hi[:12]}",
+                "stream": path_slug,
+                "sequence": base_seq + seq - 1,
+                "region": state.region,
+                "recorded_at": item_timestamps[idx],
+                "digest": hi[12:28],
+            }
+            if canary_enabled:
+                item_obj["acct_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "acct", seq)
+                item_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
+            items.append(item_obj)
         self_base = "/api/v1/records" if clean_path == "/" else clean_path
         self_url = (
             f"{self_base}?cursor={cursor.strip()}"
@@ -1099,16 +1348,18 @@ def build_polymorphic_decoy_payload(
         hi = hashlib.sha256(
             f"snp:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
         ).hexdigest()
-        snapshots.append(
-            {
-                "snapshot_id": f"snp_{hi[:12]}",
-                "partition": f"{path_slug}-p{seq:03d}",
-                "sequence": seq,
-                "region": state.region,
-                "created_at": item_timestamps[idx],
-                "etag": hi[12:28],
-            }
-        )
+        snap_obj: Dict[str, Any] = {
+            "snapshot_id": f"snp_{hi[:12]}",
+            "partition": f"{path_slug}-p{seq:03d}",
+            "sequence": seq,
+            "region": state.region,
+            "created_at": item_timestamps[idx],
+            "etag": hi[12:28],
+        }
+        if canary_enabled:
+            snap_obj["acct_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "acct", seq)
+            snap_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
+        snapshots.append(snap_obj)
     return {
         "result": "success",
         "trace_id": f"trc_{h_base[:16]}",
@@ -1129,6 +1380,11 @@ def build_fallback_rgp_payload(
     secret: Optional[str] = None,
     cursor: Optional[str] = None,
     host: Optional[str] = None,
+    schema_profile: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    canary_enabled: bool = True,
+    canary_secret: Optional[str] = None,
+    drift_strength: float = DEFAULT_DRIFT_STRENGTH,
 ) -> Dict[str, Any]:
     """Backward-compatible entry point returning a polymorphic business-domain decoy payload."""
     _ = shunt_reason
@@ -1139,6 +1395,11 @@ def build_fallback_rgp_payload(
         secret=secret,
         cursor=cursor,
         host=host,
+        schema_profile=schema_profile,
+        tenant_id=tenant_id,
+        canary_enabled=canary_enabled,
+        canary_secret=canary_secret,
+        drift_strength=drift_strength,
     )
 
 
@@ -1812,6 +2073,7 @@ class OublietteDefangMiddleware:
         host: Optional[str] = None,
         key_host: Optional[str] = None,
         neutral_only: bool = False,
+        schema_profile: Optional[str] = None,
     ) -> None:
         incoming_cursor = _extract_cursor_from_query_bytes(query_bytes)
         cursor_secret = self.config.resolve_cursor_secret(
@@ -1858,6 +2120,11 @@ class OublietteDefangMiddleware:
                 cursor=incoming_cursor,
                 secret=cursor_secret,
                 host=host,
+                schema_profile=schema_profile,
+                tenant_id=self.config.resolve_tenant_key(host=key_host if key_host is not None else host),
+                canary_enabled=self.config.resolve_canary_enabled(),
+                canary_secret=self.config.resolve_canary_secret(host=key_host if key_host is not None else host),
+                drift_strength=self.config.resolve_drift_strength(),
             )
         await _send_json_200(send, payload, extra_headers=op_headers)
 
@@ -1901,6 +2168,20 @@ class OublietteDefangMiddleware:
         )
 
         sandbox_base = self.config.resolve_sandbox_url()
+        raw_req_profile = (_get_header_value(scope_headers, b"x-sisu-schema-profile") or "").strip().lower()
+        explicit_cfg_profile: Optional[str] = None
+        if isinstance(self.config.schema_profile, str) and self.config.schema_profile.strip():
+            explicit_cfg_profile = normalize_schema_profile(self.config.schema_profile)
+        else:
+            for _env_p in ("OUBLIETTE_SCHEMA_PROFILE", "SISU_SCHEMA_PROFILE"):
+                _ev = os.getenv(_env_p, "").strip()
+                if _ev:
+                    explicit_cfg_profile = normalize_schema_profile(_ev)
+                    break
+        local_schema_profile: Optional[str] = (
+            raw_req_profile if raw_req_profile in VALID_SCHEMA_PROFILES else explicit_cfg_profile
+        )
+        effective_schema_profile = local_schema_profile or self.config.resolve_schema_profile()
         if decoy_execution != "remote" or not sandbox_base:
             await self._send_route_shaped_decoy(
                 send=send,
@@ -1910,6 +2191,7 @@ class OublietteDefangMiddleware:
                 host=effective_host,
                 key_host=request_host,
                 neutral_only=False,
+                schema_profile=local_schema_profile,
             )
             return
 
@@ -1940,6 +2222,7 @@ class OublietteDefangMiddleware:
         else:
             forward_headers.pop("x-sisu-tenant-key", None)
         forward_headers["x-sisu-plugin"] = "python-sdk"
+        forward_headers["x-sisu-schema-profile"] = effective_schema_profile
         forward_headers["x-oubliette-shunt-reason"] = shunt_reason
 
         body = b""

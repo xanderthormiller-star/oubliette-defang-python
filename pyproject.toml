@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "oubliette-defang"
-version = "1.5.0"
+version = "1.6.0"
 description = "Drop-in ASGI defensive shunt middleware (FastAPI, Starlette, Litestar, Django ASGI) for SiSu's Oubliette Architecture (https://sandbox.getoubliette.com)."
 readme = "README.md"
 license = "MIT"
@@ -33,6 +33,9 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://oubliettetrap.com"
+
+[project.scripts]
+oubliette-verify-canary = "oubliette_defang.canary:main"
 
 [project.optional-dependencies]
 dev = [

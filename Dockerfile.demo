@@ -1,0 +1,31 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8083
+
+WORKDIR /app
+
+RUN groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid appuser --shell /usr/sbin/nologin --create-home appuser
+
+RUN pip install --no-cache-dir \
+    hatchling>=1.21.0 \
+    fastapi==0.115.6 \
+    "uvicorn[standard]==0.32.1" \
+    httpx==0.28.1
+
+COPY pyproject.toml README.md LICENSE ./
+COPY oubliette_defang/ ./oubliette_defang/
+RUN pip install --no-cache-dir --no-build-isolation --no-deps .
+
+COPY --chown=appuser:appuser demo_app.py ./demo_app.py
+
+USER appuser
+
+EXPOSE 8083
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import os, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:' + (os.environ.get('PORT') or '8083') + '/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"]
+
+CMD ["sh", "-c", "exec uvicorn demo_app:app --host 0.0.0.0 --port ${PORT:-8083}"]

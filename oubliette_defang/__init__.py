@@ -1,16 +1,25 @@
 # Copyright (c) 2026 SiSu (MIT License)
 from __future__ import annotations
 
+from .canary import (
+    CANARY_FALSE_POSITIVE_BOUND,
+    CANARY_FALSE_POSITIVE_BOUND_STR,
+    generate_canary_id,
+    verify_canary,
+)
 from .middleware import (
     DEFAULT_DECOY_EXECUTION,
     DEFAULT_DECOY_ROUTE_PATHS,
+    DEFAULT_DRIFT_STRENGTH,
     DEFAULT_EDGE_MAX_SHUNT_RPS,
     DEFAULT_LURE_PATHS,
     DEFAULT_MODE,
     DEFAULT_PASS_THROUGH_PATHS,
     DEFAULT_PROTECTED_PATH_PREFIXES,
     DEFAULT_SANDBOX_URL,
+    DEFAULT_SCHEMA_PROFILE,
     SDK_VERSION,
+    VALID_SCHEMA_PROFILES,
     OublietteConfig,
     OublietteDefangMiddleware,
     build_dashboard_decoy_html,
@@ -21,6 +30,7 @@ from .middleware import (
     constant_time_secret_equals,
     generate_opaque_cursor,
     hash_client_ip,
+    normalize_schema_profile,
     reset_deduplicated_warnings,
     scrub_telemetry_event,
 )
@@ -28,15 +38,20 @@ from .middleware import (
 __version__ = SDK_VERSION
 
 __all__ = [
+    "CANARY_FALSE_POSITIVE_BOUND",
+    "CANARY_FALSE_POSITIVE_BOUND_STR",
     "DEFAULT_DECOY_EXECUTION",
     "DEFAULT_DECOY_ROUTE_PATHS",
+    "DEFAULT_DRIFT_STRENGTH",
     "DEFAULT_EDGE_MAX_SHUNT_RPS",
     "DEFAULT_LURE_PATHS",
     "DEFAULT_MODE",
     "DEFAULT_PASS_THROUGH_PATHS",
     "DEFAULT_PROTECTED_PATH_PREFIXES",
     "DEFAULT_SANDBOX_URL",
+    "DEFAULT_SCHEMA_PROFILE",
     "SDK_VERSION",
+    "VALID_SCHEMA_PROFILES",
     "__version__",
     "OublietteConfig",
     "OublietteDefangMiddleware",
@@ -46,8 +61,11 @@ __all__ = [
     "build_polymorphic_decoy_payload",
     "build_telemetry_decoy_payload",
     "constant_time_secret_equals",
+    "generate_canary_id",
     "generate_opaque_cursor",
     "hash_client_ip",
+    "normalize_schema_profile",
     "reset_deduplicated_warnings",
     "scrub_telemetry_event",
+    "verify_canary",
 ]
