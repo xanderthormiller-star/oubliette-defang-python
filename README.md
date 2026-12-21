@@ -8,7 +8,21 @@ Drop-in ASGI defensive shunt middleware for **Oubliette**. Approved requests wit
 pip install oubliette-defang
 ```
 
-## 5-Line Drop-In Examples
+## 3-Line Zero-Config Drop-In (FastAPI)
+
+No environment variables or arguments are required to get started. When `AUTHORIZED_TOKENS`, `SISU_TENANT_KEY`, and `OUBLIETTE_CURSOR_SECRET` are unset, `OublietteDefangMiddleware` deterministically derives bootstrap keys from `host_seed` (or the request `Host` header / `socket.gethostname()`) and logs `oubliette_auto_keys_active` with your live dashboard URL:
+
+```python
+from fastapi import FastAPI
+from oubliette_defang import OublietteDefangMiddleware
+
+app = FastAPI()
+app.add_middleware(OublietteDefangMiddleware)
+```
+
+> **Production Warning:** Zero-config bootstrap keys are intended for local development and evaluation only. In production, always set `AUTHORIZED_TOKENS` (or pass `authorized_tokens`), `SISU_TENANT_KEY`, and `OUBLIETTE_CURSOR_SECRET` explicitly so bearer tokens cannot be derived from your public hostname.
+
+## Production Drop-In Examples (Explicit `AUTHORIZED_TOKENS`)
 
 ### FastAPI
 
@@ -71,8 +85,10 @@ config = OublietteConfig(
 app.add_middleware(OublietteDefangMiddleware, config=config)
 ```
 
-- **`authorized_tokens` / `authorized_token` / `expected_token`**: One or more valid Bearer tokens (iterable or comma-separated string). Falls back to `AUTHORIZED_TOKENS`, `AUTHORIZED_TOKEN`, and `OUBLIETTE_BEARER_TOKEN`.
-- **`tenant_key`**: Optional tenant key sent to the sandbox as `X-SiSu-Tenant-Key`. Falls back to `SISU_TENANT_KEY`, `OUBLIETTE_TENANT_KEY`, and `TENANT_KEY`.
+- **`authorized_tokens` / `authorized_token` / `expected_token`**: One or more valid Bearer tokens (iterable or comma-separated string). Falls back to `AUTHORIZED_TOKENS`, `AUTHORIZED_TOKEN`, and `OUBLIETTE_BEARER_TOKEN`, or deterministically derives `tok_auto_<sha256[:24]>` when unset.
+- **`tenant_key`**: Optional tenant key sent to the sandbox as `X-SiSu-Tenant-Key`. Falls back to `SISU_TENANT_KEY`, `OUBLIETTE_TENANT_KEY`, and `TENANT_KEY`, or deterministically derives `sisu_<sha256[:16]>` when unset.
+- **`host_seed`**: Optional explicit seed used for zero-config key derivation. Defaults to the normalized request `Host` header, falling back to `socket.gethostname().lower()`.
+- **`cursor_secret`**: Optional HMAC secret for sticky decoy cursors. Falls back to `SISU_CURSOR_SECRET` and `OUBLIETTE_CURSOR_SECRET`, or deterministically derives `sha256("oubliette-cursor:" + tenant_key)` when unset.
 - **`sandbox_url`**: Defaults to `https://sandbox.getoubliette.com` (overridden by `SANDBOX_URL` when left at the default).
 - **`pass_through_paths`**: Segment-aware prefixes that bypass auth after untrusted `X-Oubliette-*` headers are stripped.
 - **`lure_paths`**: Segment-aware trap prefixes that always silently shunt (`200 OK`) on missing or invalid credentials.

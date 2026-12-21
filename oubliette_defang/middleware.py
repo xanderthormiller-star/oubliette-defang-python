@@ -26,10 +26,13 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import math
 import os
 import re
 import secrets
+import socket
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -70,6 +73,49 @@ DEFAULT_DECOY_ROUTE_PATHS: Tuple[str, ...] = (
 FRAGMENT_LURE_PREFIX = "/api/v1/keys/fragment"
 
 _DEFAULT_CURSOR_SECRET = secrets.token_hex(32)
+_LOGGER = logging.getLogger("oubliette_defang")
+_LOGGED_AUTO_KEY_HOSTS: set[str] = set()
+_LOGGED_AUTO_KEY_LOCK = threading.Lock()
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _normalize_host_seed(raw_host: Optional[str]) -> str:
+    if not raw_host:
+        return ""
+    cleaned = raw_host.replace("\r", "").replace("\n", "").split(",", 1)[0].strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("["):
+        if "]:" in cleaned:
+            cleaned = cleaned.split("]:", 1)[0] + "]"
+    elif ":" in cleaned:
+        cleaned = cleaned.split(":", 1)[0]
+    return cleaned.rstrip(".").strip()
+
+
+def _log_auto_keys_once(host_seed: str, tenant_key: str) -> None:
+    with _LOGGED_AUTO_KEY_LOCK:
+        if host_seed in _LOGGED_AUTO_KEY_HOSTS:
+            return
+        _LOGGED_AUTO_KEY_HOSTS.add(host_seed)
+    _LOGGER.warning(
+        json.dumps(
+            {
+                "event": "oubliette_auto_keys_active",
+                "host_seed": host_seed,
+                "tenant_key": tenant_key,
+                "dashboard_url": f"https://sandbox.getoubliette.com/dashboard?tenant={tenant_key}",
+                "warning": (
+                    "Oubliette zero-config bootstrap keys are active. "
+                    "Set AUTHORIZED_TOKENS, SISU_TENANT_KEY, and OUBLIETTE_CURSOR_SECRET in production."
+                ),
+            },
+            sort_keys=True,
+        )
+    )
 _FRAGMENT_PATH_RE = re.compile(r"^/api/v1/keys/fragment/([^/]+)/?$")
 _OPAQUE_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
@@ -235,6 +281,7 @@ class OublietteConfig:
     authorized_tokens: Optional[Union[str, Iterable[str]]] = None
     expected_tenant_key: Optional[str] = None
     tenant_key: Optional[str] = None
+    host_seed: Optional[str] = None
     sandbox_url: str = DEFAULT_SANDBOX_URL
     sandbox_timeout_seconds: float = DEFAULT_SANDBOX_TIMEOUT_SECONDS
     pass_through_paths: Sequence[str] = DEFAULT_PASS_THROUGH_PATHS
@@ -244,7 +291,19 @@ class OublietteConfig:
     auth_401_on_expired: bool = True
     cursor_secret: Optional[str] = None
 
-    def resolve_authorized_tokens(self) -> List[str]:
+    def resolve_host_seed(self, host: Optional[str] = None) -> str:
+        explicit_seed = _normalize_host_seed(self.host_seed)
+        if explicit_seed:
+            return explicit_seed
+        header_seed = _normalize_host_seed(host)
+        if header_seed:
+            return header_seed
+        return _normalize_host_seed(socket.gethostname()) or "localhost"
+
+    def _has_explicit_or_env_tokens(self) -> bool:
+        return bool(self._collect_configured_tokens())
+
+    def _collect_configured_tokens(self) -> List[str]:
         tokens: List[str] = []
         seen: set[str] = set()
 
@@ -269,7 +328,8 @@ class OublietteConfig:
             if self.expected_token is not None:
                 _append_unique_token(tokens, seen, self.expected_token)
 
-            return tokens
+            if tokens:
+                return tokens
 
         env_tokens = os.getenv("AUTHORIZED_TOKENS", "")
         if env_tokens:
@@ -283,36 +343,78 @@ class OublietteConfig:
 
         return tokens
 
-    def resolve_expected_token(self) -> str:
+    def _has_explicit_or_env_tenant_key(self) -> bool:
+        if self.tenant_key and self.tenant_key.strip():
+            return True
+        for env_name in ("SISU_TENANT_KEY", "OUBLIETTE_TENANT_KEY", "TENANT_KEY"):
+            if os.getenv(env_name, "").strip():
+                return True
+        return False
+
+    def _has_explicit_or_env_cursor_secret(self) -> bool:
+        if isinstance(self.cursor_secret, str) and self.cursor_secret.strip():
+            return True
+        for env_name in ("SISU_CURSOR_SECRET", "OUBLIETTE_CURSOR_SECRET"):
+            if os.getenv(env_name, "").strip():
+                return True
+        return False
+
+    def _maybe_log_auto_keys(self, host: Optional[str] = None) -> None:
+        if (
+            self._has_explicit_or_env_tokens()
+            and self._has_explicit_or_env_tenant_key()
+            and self._has_explicit_or_env_cursor_secret()
+        ):
+            return
+        seed = self.resolve_host_seed(host)
+        tenant_key = self.resolve_tenant_key(host)
+        _log_auto_keys_once(seed, tenant_key)
+
+    def resolve_authorized_tokens(self, host: Optional[str] = None) -> List[str]:
+        tokens = self._collect_configured_tokens()
+        if tokens:
+            return tokens
+        seed = self.resolve_host_seed(host)
+        tenant_key = self.resolve_tenant_key(host)
+        derived = f"tok_auto_{_sha256_hex('oubliette-auth:' + tenant_key + ':' + seed)[:24]}"
+        return [derived]
+
+    def resolve_expected_token(self, host: Optional[str] = None) -> str:
         if self.expected_token is not None:
-            return _normalize_token_value(self.expected_token)
+            normalized = _normalize_token_value(self.expected_token)
+            if normalized:
+                return normalized
         if self.authorized_token is not None:
-            return _normalize_token_value(self.authorized_token)
-        tokens = self.resolve_authorized_tokens()
+            normalized = _normalize_token_value(self.authorized_token)
+            if normalized:
+                return normalized
+        tokens = self.resolve_authorized_tokens(host=host)
         return tokens[0] if tokens else ""
 
-    def resolve_tenant_key(self) -> str:
+    def resolve_tenant_key(self, host: Optional[str] = None) -> str:
         if self.tenant_key and self.tenant_key.strip():
             return self.tenant_key.strip()
         for env_name in ("SISU_TENANT_KEY", "OUBLIETTE_TENANT_KEY", "TENANT_KEY"):
             env_key = os.getenv(env_name, "").strip()
             if env_key:
                 return env_key
-        return ""
+        seed = self.resolve_host_seed(host)
+        return f"sisu_{_sha256_hex('sisu-tenant:' + seed)[:16]}"
 
     def resolve_sandbox_url(self) -> str:
         if self.sandbox_url is None or self.sandbox_url == DEFAULT_SANDBOX_URL:
             return os.getenv("SANDBOX_URL", "").strip() or DEFAULT_SANDBOX_URL
         return self.sandbox_url.strip()
 
-    def resolve_cursor_secret(self) -> Optional[str]:
+    def resolve_cursor_secret(self, host: Optional[str] = None) -> str:
         if isinstance(self.cursor_secret, str) and self.cursor_secret.strip():
             return self.cursor_secret.strip()
         for env_name in ("SISU_CURSOR_SECRET", "OUBLIETTE_CURSOR_SECRET"):
             env_val = os.getenv(env_name, "").strip()
             if env_val:
                 return env_val
-        return None
+        tenant_key = self.resolve_tenant_key(host)
+        return _sha256_hex("oubliette-cursor:" + tenant_key)
 
 
 def constant_time_secret_equals(provided: str, expected: str) -> bool:
@@ -1117,9 +1219,11 @@ class OublietteDefangMiddleware:
         egress_send = _make_egress_sanitizing_send(send)
 
         request_path = str(scope.get("path", "/"))
+        request_host = _get_header_value(sanitized_headers, b"host")
 
         # 2. Spoofed X-Oubliette-* headers are ALWAYS silently shunted
         if spoofed_detected:
+            self.config._maybe_log_auto_keys(host=request_host)
             await self._shunt_to_sandbox(
                 sanitized_scope,
                 receive,
@@ -1132,6 +1236,8 @@ class OublietteDefangMiddleware:
         if _matches_path_prefix(request_path, self._pass_through_paths):
             await self.app(sanitized_scope, receive, egress_send)
             return
+
+        self.config._maybe_log_auto_keys(host=request_host)
 
         is_lure = _matches_path_prefix(request_path, self._lure_paths)
         is_decoy_route = _is_dashboard_path(request_path) or _is_telemetry_path(request_path)
@@ -1165,7 +1271,7 @@ class OublietteDefangMiddleware:
             )
             return
 
-        authorized_tokens = self.config.resolve_authorized_tokens()
+        authorized_tokens = self.config.resolve_authorized_tokens(host=request_host)
         if not constant_time_secret_in(provided_token, authorized_tokens):
             if not is_shunt_route and (self.config.auth_401_on_expired or is_auth_401_path):
                 await _send_json_401(egress_send)
@@ -1203,9 +1309,12 @@ class OublietteDefangMiddleware:
         query_bytes: bytes,
         shunt_reason: str,
         host: Optional[str] = None,
+        key_host: Optional[str] = None,
     ) -> None:
         incoming_cursor = _extract_cursor_from_query_bytes(query_bytes)
-        cursor_secret = self.config.resolve_cursor_secret()
+        cursor_secret = self.config.resolve_cursor_secret(
+            host=key_host if key_host is not None else host
+        )
         decoded = verify_and_decode_cursor(incoming_cursor, secret=cursor_secret)
         rate_page = (decoded.page + 1) if decoded is not None else 1
         op_headers = _build_operational_headers(
@@ -1254,10 +1363,10 @@ class OublietteDefangMiddleware:
         sandbox_base = self.config.resolve_sandbox_url()
 
         scope_headers = sanitized_scope.get("headers", [])
+        request_host = _get_header_value(scope_headers, b"host") or ""
         effective_host = (
             _get_header_value(scope_headers, b"x-forwarded-host")
-            or _get_header_value(scope_headers, b"host")
-            or ""
+            or request_host
         ).split(",")[0].strip()
 
         if not sandbox_base:
@@ -1267,6 +1376,7 @@ class OublietteDefangMiddleware:
                 query_bytes=query_bytes,
                 shunt_reason=shunt_reason,
                 host=effective_host,
+                key_host=request_host,
             )
             return
 
@@ -1287,7 +1397,7 @@ class OublietteDefangMiddleware:
         if "x-forwarded-host" not in forward_headers and original_host:
             forward_headers["x-forwarded-host"] = original_host
 
-        resolved_tenant = self.config.resolve_tenant_key()
+        resolved_tenant = self.config.resolve_tenant_key(host=request_host)
         forward_headers.pop("x-2kket-tenant-key", None)
         if resolved_tenant:
             forward_headers["x-sisu-tenant-key"] = resolved_tenant
@@ -1321,6 +1431,7 @@ class OublietteDefangMiddleware:
                 query_bytes=query_bytes,
                 shunt_reason=shunt_reason,
                 host=effective_host,
+                key_host=request_host,
             )
             return
 
@@ -1332,6 +1443,7 @@ class OublietteDefangMiddleware:
                 query_bytes=query_bytes,
                 shunt_reason=shunt_reason,
                 host=effective_host,
+                key_host=request_host,
             )
             return
 
@@ -1355,7 +1467,7 @@ class OublietteDefangMiddleware:
             resp_headers.append((kb, v.encode("latin-1")))
         incoming_cursor = _extract_cursor_from_query_bytes(query_bytes)
         decoded_cur = verify_and_decode_cursor(
-            incoming_cursor, secret=self.config.resolve_cursor_secret()
+            incoming_cursor, secret=self.config.resolve_cursor_secret(host=request_host)
         )
         resp_headers.extend(
             _build_operational_headers(

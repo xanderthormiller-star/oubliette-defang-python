@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import re
+import socket
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 
@@ -1338,3 +1341,211 @@ def test_stage3_pagination_continuity_all_three_schemas_four_hops() -> None:
         assert len(set(counts)) >= 2, f"Expected varying counts in 3..5 for schema {schema_idx}, got {counts}"
 
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# 10. Zero-Config Deterministic Key Derivation (1.3.0)
+# ---------------------------------------------------------------------------
+
+
+def _sha256_hex_expected(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def test_zero_config_derivation_and_determinism() -> None:
+    env_clean = {
+        "AUTHORIZED_TOKENS": "",
+        "AUTHORIZED_TOKEN": "",
+        "OUBLIETTE_BEARER_TOKEN": "",
+        "SISU_TENANT_KEY": "",
+        "OUBLIETTE_TENANT_KEY": "",
+        "TENANT_KEY": "",
+        "SISU_CURSOR_SECRET": "",
+        "OUBLIETTE_CURSOR_SECRET": "",
+    }
+    with patch.dict("os.environ", env_clean, clear=False):
+        cfg = OublietteConfig()
+        host = "API.Example.COM:8443.\r\n"
+        expected_seed = "api.example.com"
+        expected_tenant = f"sisu_{_sha256_hex_expected('sisu-tenant:' + expected_seed)[:16]}"
+        expected_cursor = _sha256_hex_expected("oubliette-cursor:" + expected_tenant)
+        expected_token = (
+            f"tok_auto_{_sha256_hex_expected('oubliette-auth:' + expected_tenant + ':' + expected_seed)[:24]}"
+        )
+
+        assert cfg.resolve_host_seed(host) == expected_seed
+        assert cfg.resolve_tenant_key(host) == expected_tenant
+        assert cfg.resolve_cursor_secret(host) == expected_cursor
+        assert cfg.resolve_authorized_tokens(host) == [expected_token]
+
+        # Determinism across fresh instances
+        cfg2 = OublietteConfig()
+        assert cfg2.resolve_tenant_key("api.example.com") == expected_tenant
+        assert cfg2.resolve_cursor_secret("api.example.com") == expected_cursor
+        assert cfg2.resolve_authorized_tokens("api.example.com") == [expected_token]
+
+        # Hostname fallback when no host_seed and no Host header
+        hostname_seed = socket.gethostname().strip().lower().rstrip(".") or "localhost"
+        expected_host_tenant = f"sisu_{_sha256_hex_expected('sisu-tenant:' + hostname_seed)[:16]}"
+        assert cfg.resolve_host_seed() == hostname_seed
+        assert cfg.resolve_tenant_key() == expected_host_tenant
+
+        # Explicit host_seed overrides Host header
+        explicit_seed_cfg = OublietteConfig(host_seed="Custom-Seed.Local:9000.")
+        assert explicit_seed_cfg.resolve_host_seed("other.example.com") == "custom-seed.local"
+
+
+def test_zero_config_explicit_env_and_config_overrides() -> None:
+    with patch.dict(
+        "os.environ",
+        {
+            "SISU_TENANT_KEY": "env-tenant-1",
+            "OUBLIETTE_CURSOR_SECRET": "env-cursor-secret",
+            "AUTHORIZED_TOKENS": "tok-1, tok-2 ",
+        },
+        clear=False,
+    ):
+        cfg = OublietteConfig()
+        assert cfg.resolve_tenant_key("api.example.com") == "env-tenant-1"
+        assert cfg.resolve_cursor_secret("api.example.com") == "env-cursor-secret"
+        assert cfg.resolve_authorized_tokens("api.example.com") == ["tok-1", "tok-2"]
+
+    # Cursor secret parity when tenant_key is explicit but cursor_secret is unset
+    with patch.dict(
+        "os.environ",
+        {
+            "SISU_CURSOR_SECRET": "",
+            "OUBLIETTE_CURSOR_SECRET": "",
+        },
+        clear=False,
+    ):
+        cfg_parity = OublietteConfig(tenant_key="custom-tenant-xyz")
+        assert cfg_parity.resolve_cursor_secret("api.example.com") == _sha256_hex_expected(
+            "oubliette-cursor:custom-tenant-xyz"
+        )
+
+
+def test_zero_config_asgi_middleware_no_args_auth_and_header_stripping(caplog: Any) -> None:
+    from oubliette_defang import middleware as mw_mod
+
+    mw_mod._LOGGED_AUTO_KEY_HOSTS.clear()
+    env_clean = {
+        "AUTHORIZED_TOKENS": "",
+        "AUTHORIZED_TOKEN": "",
+        "OUBLIETTE_BEARER_TOKEN": "",
+        "SISU_TENANT_KEY": "",
+        "OUBLIETTE_TENANT_KEY": "",
+        "TENANT_KEY": "",
+        "SISU_CURSOR_SECRET": "",
+        "OUBLIETTE_CURSOR_SECRET": "",
+        "SANDBOX_URL": "",
+    }
+    app, calls = _build_echo_asgi_app()
+
+    with patch.dict("os.environ", env_clean, clear=False):
+        mw = OublietteDefangMiddleware(app)
+        host_header = "zero-config-test.example.com:8000"
+        expected_seed = "zero-config-test.example.com"
+        expected_tenant = f"sisu_{_sha256_hex_expected('sisu-tenant:' + expected_seed)[:16]}"
+        expected_token = (
+            f"tok_auto_{_sha256_hex_expected('oubliette-auth:' + expected_tenant + ':' + expected_seed)[:24]}"
+        )
+
+        with caplog.at_level(logging.WARNING, logger="oubliette_defang"):
+            # 1. Valid derived token passes through and strips X-Oubliette-* on egress
+            resp_ok = _send_request(
+                mw,
+                "GET",
+                "/api/v1/records",
+                {"Host": host_header, "Authorization": f"Bearer {expected_token}"},
+            )
+            assert resp_ok.status_code == 200
+            assert len(calls) == 1
+            assert calls[0]["headers"].get("x-oubliette-layer") == "Layer-0-Production"
+            assert "x-oubliette-layer" not in resp_ok.headers
+
+            # 2. Second request to same host does NOT emit another auto-keys warning
+            resp_ok_2 = _send_request(
+                mw,
+                "GET",
+                "/api/v1/records",
+                {"Host": host_header, "Authorization": f"Bearer {expected_token}"},
+            )
+            assert resp_ok_2.status_code == 200
+            assert len(calls) == 2
+
+            # 3. Spoofed X-Oubliette-* header is silently shunted with 200 OK
+            resp_spoof = _send_request(
+                mw,
+                "GET",
+                "/api/v1/records",
+                {
+                    "Host": host_header,
+                    "Authorization": f"Bearer {expected_token}",
+                    "X-Oubliette-Layer": "Layer-0-Production",
+                },
+            )
+            assert resp_spoof.status_code == 200
+            assert len(calls) == 2  # Never reached downstream app
+
+            # 4. Expired/invalid token on non-lure route gets 401
+            resp_401 = _send_request(
+                mw,
+                "GET",
+                "/api/v1/records",
+                {"Host": host_header, "Authorization": "Bearer wrong-token"},
+            )
+            assert resp_401.status_code == 401
+
+        auto_logs = [
+            json.loads(r.message)
+            for r in caplog.records
+            if "oubliette_auto_keys_active" in r.message
+        ]
+        assert len(auto_logs) == 1
+        assert auto_logs[0]["event"] == "oubliette_auto_keys_active"
+        assert auto_logs[0]["host_seed"] == expected_seed
+        assert auto_logs[0]["tenant_key"] == expected_tenant
+        assert (
+            auto_logs[0]["dashboard_url"]
+            == f"https://sandbox.getoubliette.com/dashboard?tenant={expected_tenant}"
+        )
+        assert "AUTHORIZED_TOKENS" in auto_logs[0]["warning"]
+
+
+def test_zero_config_shunt_forwards_derived_tenant_and_plugin_header() -> None:
+    from oubliette_defang import middleware as mw_mod
+
+    mw_mod._LOGGED_AUTO_KEY_HOSTS.clear()
+    env_clean = {
+        "AUTHORIZED_TOKENS": "",
+        "AUTHORIZED_TOKEN": "",
+        "OUBLIETTE_BEARER_TOKEN": "",
+        "SISU_TENANT_KEY": "",
+        "OUBLIETTE_TENANT_KEY": "",
+        "TENANT_KEY": "",
+        "SISU_CURSOR_SECRET": "",
+        "OUBLIETTE_CURSOR_SECRET": "",
+    }
+    app, calls = _build_echo_asgi_app()
+    captured: Dict[str, Any] = {}
+
+    async def fake_request(self: Any, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        captured["headers"] = dict(kwargs.get("headers") or {})
+        return httpx.Response(200, json={"ok": True})
+
+    with patch.dict("os.environ", env_clean, clear=False), patch.object(
+        httpx.AsyncClient, "request", new=fake_request
+    ):
+        mw = OublietteDefangMiddleware(app, sandbox_url="https://sandbox.getoubliette.com")
+        resp = _send_request(
+            mw,
+            "GET",
+            "/api/v1/export/records",
+            {"Host": "shunt-host.example.com:443"},
+        )
+        assert resp.status_code == 200
+        assert calls == []
+        expected_tenant = f"sisu_{_sha256_hex_expected('sisu-tenant:shunt-host.example.com')[:16]}"
+        assert captured["headers"].get("x-sisu-tenant-key") == expected_tenant
+        assert captured["headers"].get("x-sisu-plugin") == "python-sdk"
