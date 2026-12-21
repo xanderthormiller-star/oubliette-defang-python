@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence
 CANARY_FALSE_POSITIVE_BOUND: float = 2.0 ** -48
 CANARY_FALSE_POSITIVE_BOUND_STR: str = "2^-48"
 
-_CANARY_TOKEN_RE = re.compile(r"\b(acct|trc)_([0-9a-f]{4,16})_([0-9a-f]{12})\b")
+_CANARY_TOKEN_RE = re.compile(r"\b(acct|trc|ref|ext)_([0-9a-f]{4,16})_([0-9a-f]{12})\b")
 _DEFAULT_CANARY_SECRET: str = secrets.token_hex(32)
 
 
@@ -40,7 +40,7 @@ def generate_canary_id(
 
     Format: ``<kind>_<index_hex>_<mac12>`` (48-bit MAC tag -> 2^-48 false-positive bound).
     """
-    norm_kind = "acct" if kind == "acct" else "trc"
+    norm_kind = kind if kind in ("acct", "trc", "ref", "ext") else "trc"
     norm_tenant = (tenant_id or "default").strip() or "default"
     idx_val = max(0, int(index))
     index_hex = f"{idx_val:04x}"

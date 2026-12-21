@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "oubliette-defang"
-version = "1.6.0"
+version = "1.7.0"
 description = "Drop-in ASGI defensive shunt middleware (FastAPI, Starlette, Litestar, Django ASGI) for SiSu's Oubliette Architecture (https://sandbox.getoubliette.com)."
 readme = "README.md"
 license = "MIT"

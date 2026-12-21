@@ -51,8 +51,8 @@ def _make_v160_config(
     )
 
 
-def test_sdk_version_is_160() -> None:
-    assert SDK_VERSION == "1.6.0"
+def test_sdk_version_is_170() -> None:
+    assert SDK_VERSION == "1.7.0"
 
 
 @pytest.mark.parametrize(

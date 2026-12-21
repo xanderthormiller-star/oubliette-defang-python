@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from datetime import datetime, timezone
+from email.utils import formatdate
 import hashlib
 import hmac
 import html
@@ -54,7 +55,7 @@ except ImportError:  # pragma: no cover - fallback when only ASGI stdlib types a
     Send = Callable[[Message], Awaitable[None]]  # type: ignore[misc]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]  # type: ignore[misc]
 
-SDK_VERSION = "1.6.0"
+SDK_VERSION = "1.7.0"
 DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com"
 DEFAULT_TENANT_KEY = ""
 DEFAULT_SANDBOX_TIMEOUT_SECONDS = 4.5
@@ -67,6 +68,14 @@ VALID_SCHEMA_PROFILES: Tuple[str, ...] = (
     "ledger",
     "metrics-series",
 )
+DEFAULT_DECOY_API_VERSION = "2026-04-01"
+DEFAULT_TELEMETRY_DECOY_STYLE = "status-summary"
+VALID_TELEMETRY_DECOY_STYLES: Tuple[str, ...] = (
+    "status-summary",
+    "auth-shell",
+    "metrics-stub",
+)
+DEFAULT_DECOY_LATENCY_JITTER_MS = 0
 DEFAULT_DRIFT_STRENGTH = 0.25
 DEFAULT_PROTECTED_PATH_PREFIXES: Tuple[str, ...] = ("/api/",)
 DEFAULT_DECOY_EXECUTION = "edge-local"
@@ -205,25 +214,166 @@ def _extract_path_slug(clean_path: str) -> str:
     return "catalog"
 
 
+_BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_ENTITY_NAMES: Tuple[str, ...] = (
+    "Harborline Logistics",
+    "Meridian Freight Systems",
+    "Kestrel Cloud Services",
+    "Alderwood Treasury",
+    "Brampton Data Group",
+    "Solstice Energy Partners",
+    "Cairn Infrastructure",
+    "Northbridge Clearing",
+    "Vespera Telecom",
+    "Halcyon BioLabs",
+)
+_RECORD_STATUSES: Tuple[str, ...] = (
+    "settled",
+    "active",
+    "reconciled",
+    "verified",
+    "pending_review",
+)
+_RECORD_CATEGORIES: Tuple[str, ...] = (
+    "settlement",
+    "disbursement",
+    "clearing",
+    "invoice_sync",
+    "usage_metering",
+)
+
+
+def _base62_from_bytes(data: bytes, length: int = 10) -> str:
+    val = int.from_bytes(data, "big")
+    chars: List[str] = []
+    for _ in range(length):
+        val, rem = divmod(val, 62)
+        chars.append(_BASE62_ALPHABET[rem])
+    return "".join(reversed(chars))
+
+
+def _non_round_amount(digest: bytes, offset: int, low: float = 19.0, high: float = 4850.0) -> float:
+    idx = offset % max(1, len(digest) - 4)
+    unit = int.from_bytes(digest[idx : idx + 4], "big") / 4294967295.0
+    cents = int(round((low + (high - low) * unit) * 100))
+    if cents % 100 == 0:
+        cents += 37
+    elif cents % 10 == 0:
+        cents += 3
+    return round(cents / 100.0, 2)
+
+
+def _derive_brand_from_host(host: Optional[str]) -> str:
+    norm = _normalize_host_seed(host)
+    if not norm or norm in ("localhost", "testserver", "127.0.0.1", "0.0.0.0", "[::1]", "::1"):
+        return "API Workspace"
+    try:
+        ipaddress.ip_address(norm.strip("[]"))
+        return "API Workspace"
+    except ValueError:
+        pass
+    labels = [part for part in norm.split(".") if part]
+    strip_prefixes = {
+        "api",
+        "edge",
+        "gw",
+        "gateway",
+        "www",
+        "py-edge",
+        "cf-edge",
+        "nginx-edge",
+        "traefik-edge",
+        "app",
+        "portal",
+    }
+    while len(labels) > 1 and labels[0] in strip_prefixes:
+        labels.pop(0)
+    if not labels:
+        return "API Workspace"
+    primary = re.sub(r"[^a-zA-Z0-9]+", " ", labels[0]).strip()
+    if not primary or primary.lower() in ("example", "localhost", "testserver"):
+        return "API Workspace"
+    titled = " ".join(word.capitalize() for word in primary.split())
+    return f"{titled} Workspace" if len(titled.split()) == 1 else titled
+
+
+def _derive_service_slug(brand_name: Optional[str] = None, host: Optional[str] = None) -> str:
+    raw = (brand_name or "").strip() or _derive_brand_from_host(host)
+    cleaned = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    if not cleaned or cleaned in ("api-workspace", "workspace"):
+        return "api-gateway"
+    if cleaned.endswith("-workspace"):
+        cleaned = cleaned[: -len("-workspace")].strip("-") or "api"
+    return f"{cleaned[:24]}-api"
+
+
+def _daily_bucket(now_epoch: Optional[int] = None) -> str:
+    ts = float(now_epoch) if now_epoch is not None else time.time()
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _daily_bucket_base_epoch(daily_bucket: str) -> int:
+    dt = datetime.strptime(daily_bucket, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return int(dt.timestamp()) + 72_000  # 20:00:00Z anchor within bucket
+
+
 def _build_operational_headers(
     page: int = 1,
     existing_lower_names: Optional[Sequence[bytes]] = None,
+    *,
+    body_bytes: Optional[bytes] = None,
+    session_id: str = "",
+    ts_ms: Optional[int] = None,
+    cache_control: str = "private, max-age=15",
+    api_version: str = DEFAULT_DECOY_API_VERSION,
+    include_security_headers: bool = False,
 ) -> List[Tuple[bytes, bytes]]:
     present = set(existing_lower_names or ())
     extra: List[Tuple[bytes, bytes]] = []
     if b"x-request-id" not in present:
-        extra.append((b"x-request-id", str(uuid.uuid4()).encode("ascii")))
-    if b"x-ratelimit-limit" not in present:
-        extra.append((b"x-ratelimit-limit", str(_DEFAULT_RATE_LIMIT).encode("ascii")))
-    if b"x-ratelimit-remaining" not in present:
+        if body_bytes is not None and session_id:
+            req_digest = hashlib.sha256(f"req:{session_id}:{page}".encode("utf-8")).digest()
+            req_id = f"req_{_base62_from_bytes(req_digest[:12], 12)}"
+        else:
+            req_id = f"req_{_base62_from_bytes(uuid.uuid4().bytes[:12], 12)}"
+        extra.append((b"x-request-id", req_id.encode("ascii")))
+    if b"etag" not in present and body_bytes is not None:
+        etag_val = f'"{hashlib.sha256(body_bytes).hexdigest()[:16]}"'
+        extra.append((b"etag", etag_val.encode("ascii")))
+    if b"last-modified" not in present:
+        epoch_sec = (ts_ms / 1000.0) if ts_ms is not None else time.time()
+        extra.append((b"last-modified", formatdate(epoch_sec, usegmt=True).encode("ascii")))
+    if b"vary" not in present:
+        extra.append((b"vary", b"Accept-Encoding, Authorization"))
+    if b"ratelimit-limit" not in present:
+        extra.append((b"ratelimit-limit", str(_DEFAULT_RATE_LIMIT).encode("ascii")))
+    if b"ratelimit-remaining" not in present:
         safe_page = max(1, int(page))
-        rem = max(1, _DEFAULT_RATE_LIMIT - safe_page)
-        extra.append((b"x-ratelimit-remaining", str(rem).encode("ascii")))
-    if b"x-ratelimit-reset" not in present:
-        reset_epoch = int((time.time() // 60) + 1) * 60
-        extra.append((b"x-ratelimit-reset", str(reset_epoch).encode("ascii")))
+        sess_hash = hashlib.sha256(f"rl:{session_id}:{safe_page}".encode("utf-8")).digest()[0] if session_id else 0
+        rem = max(1, _DEFAULT_RATE_LIMIT - ((sess_hash % 17) + safe_page))
+        extra.append((b"ratelimit-remaining", str(rem).encode("ascii")))
+    if b"ratelimit-reset" not in present:
+        epoch_base = int(ts_ms // 1000) if ts_ms is not None else int(time.time())
+        reset_epoch = ((epoch_base // 60) + 1) * 60
+        extra.append((b"ratelimit-reset", str(reset_epoch).encode("ascii")))
+    if b"x-content-type-options" not in present:
+        extra.append((b"x-content-type-options", b"nosniff"))
+    if b"x-api-version" not in present and api_version:
+        extra.append((b"x-api-version", api_version.encode("ascii")))
     if b"cache-control" not in present:
-        extra.append((b"cache-control", b"no-store"))
+        extra.append((b"cache-control", cache_control.encode("ascii")))
+    if include_security_headers:
+        if b"x-frame-options" not in present:
+            extra.append((b"x-frame-options", b"DENY"))
+        if b"content-security-policy" not in present:
+            extra.append(
+                (
+                    b"content-security-policy",
+                    b"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'",
+                )
+            )
+        if b"referrer-policy" not in present:
+            extra.append((b"referrer-policy", b"no-referrer"))
     return extra
 
 
@@ -492,7 +642,7 @@ def normalize_schema_profile(raw_profile: Optional[str]) -> str:
 
 @dataclass
 class OublietteConfig:
-    """Configuration for OublietteDefangMiddleware (SiSu Oubliette v1.6.0)."""
+    """Configuration for OublietteDefangMiddleware (SiSu Oubliette v1.7.0)."""
 
     expected_token: Optional[str] = None
     authorized_token: Optional[str] = None
@@ -523,6 +673,10 @@ class OublietteConfig:
     canary_enabled: bool = True
     canary_secret: Optional[str] = None
     drift_strength: Optional[float] = None
+    decoy_brand_name: Optional[str] = None
+    telemetry_decoy_style: Optional[str] = None
+    decoy_api_version: Optional[str] = None
+    decoy_latency_jitter_ms: Optional[int] = None
 
     def resolve_host_seed(self, host: Optional[str] = None) -> str:
         explicit_seed = _normalize_host_seed(self.host_seed)
@@ -737,6 +891,42 @@ class OublietteConfig:
                 pass
         return DEFAULT_DRIFT_STRENGTH
 
+    def resolve_decoy_brand_name(self, host: Optional[str] = None) -> str:
+        if isinstance(self.decoy_brand_name, str) and self.decoy_brand_name.strip():
+            return self.decoy_brand_name.strip()
+        env_val = os.getenv("DECOY_BRAND_NAME", "").strip()
+        if env_val:
+            return env_val
+        return _derive_brand_from_host(host)
+
+    def resolve_telemetry_decoy_style(self) -> str:
+        raw = (
+            self.telemetry_decoy_style
+            if isinstance(self.telemetry_decoy_style, str) and self.telemetry_decoy_style.strip()
+            else os.getenv("TELEMETRY_DECOY_STYLE", "")
+        )
+        candidate = raw.strip().lower() if raw else DEFAULT_TELEMETRY_DECOY_STYLE
+        if candidate in VALID_TELEMETRY_DECOY_STYLES:
+            return candidate
+        return DEFAULT_TELEMETRY_DECOY_STYLE
+
+    def resolve_decoy_api_version(self) -> str:
+        if isinstance(self.decoy_api_version, str) and self.decoy_api_version.strip():
+            return self.decoy_api_version.strip()
+        env_val = os.getenv("DECOY_API_VERSION", "").strip()
+        return env_val or DEFAULT_DECOY_API_VERSION
+
+    def resolve_decoy_latency_jitter_ms(self) -> int:
+        raw: Any = self.decoy_latency_jitter_ms
+        if raw is None:
+            env_val = os.getenv("DECOY_LATENCY_JITTER_MS", "").strip()
+            raw = env_val if env_val else DEFAULT_DECOY_LATENCY_JITTER_MS
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_DECOY_LATENCY_JITTER_MS
+        return max(0, min(10_000, val))
+
 
 def constant_time_secret_equals(provided: str, expected: str) -> bool:
     """Compare two secrets in constant time using SHA-256 digests and hmac.compare_digest."""
@@ -779,6 +969,25 @@ def _resolve_cursor_key_bytes(secret: Optional[str] = None) -> bytes:
     return _DEFAULT_CURSOR_SECRET.encode("utf-8")
 
 
+def encode_compact_cursor(
+    page: int,
+    epoch: int,
+    secret: Optional[str] = None,
+) -> str:
+    """Encode compact cursor state as base64url({"p": <page>, "t": <epoch>, "s": <8-byte-hmac-tag>})."""
+    key = _resolve_cursor_key_bytes(secret)
+    safe_page = max(1, int(page))
+    safe_epoch = max(1, int(epoch))
+    mac8 = hmac.new(key, f"{safe_page}:{safe_epoch}".encode("utf-8"), hashlib.sha256).digest()[:8]
+    s_tag = base64.urlsafe_b64encode(mac8).rstrip(b"=").decode("ascii")
+    payload = json.dumps(
+        {"p": safe_page, "t": safe_epoch, "s": s_tag},
+        separators=(",", ":"),
+        sort_keys=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+
+
 def encode_sticky_cursor(
     session_id: str,
     schema_idx: int,
@@ -799,8 +1008,9 @@ def encode_sticky_cursor(
 def verify_and_decode_cursor(
     token: Optional[str],
     secret: Optional[str] = None,
+    host: Optional[str] = None,
 ) -> Optional[StickyCursorState]:
-    """Verify HMAC-SHA256 in constant time and decode a v2 sticky cursor token."""
+    """Verify HMAC-SHA256 in constant time and decode compact JSON or v2 sticky cursor tokens."""
     if not isinstance(token, str):
         return None
     stripped = token.strip()
@@ -811,12 +1021,52 @@ def verify_and_decode_cursor(
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
     except Exception:
         return None
+
+    key = _resolve_cursor_key_bytes(secret)
+
+    # Compact v1.7.0 JSON cursor: {"p": <page>, "t": <epoch>, "s": <8-byte-hmac-tag>}
+    if raw.startswith(b"{"):
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        p_val = obj.get("p")
+        t_val = obj.get("t")
+        s_val = obj.get("s")
+        if (
+            not isinstance(p_val, int)
+            or isinstance(p_val, bool)
+            or not isinstance(t_val, int)
+            or isinstance(t_val, bool)
+            or not isinstance(s_val, str)
+            or p_val < 1
+            or p_val > 10_000_000
+            or t_val <= 0
+        ):
+            return None
+        expected_mac8 = hmac.new(
+            key, f"{p_val}:{t_val}".encode("utf-8"), hashlib.sha256
+        ).digest()[:8]
+        expected_tag = base64.urlsafe_b64encode(expected_mac8).rstrip(b"=").decode("ascii")
+        if not hmac.compare_digest(s_val, expected_tag):
+            return None
+        sid_digest = hashlib.sha256(f"compact:{p_val}:{t_val}".encode("utf-8")).digest()
+        region = resolve_host_region(host) if (host and host.strip()) else "us-central-1"
+        return StickyCursorState(
+            session_id=sid_digest[:4].hex(),
+            schema_idx=0,
+            region=region,
+            page=p_val,
+            ts_ms=t_val * 1000,
+        )
+
     if len(raw) < 18 or raw[-17:-16] != b"\x1f":
         return None
 
     state_bytes = raw[:-17]
     provided_mac = raw[-16:]
-    key = _resolve_cursor_key_bytes(secret)
     expected_mac = hmac.new(key, state_bytes, hashlib.sha256).digest()[:16]
     if not hmac.compare_digest(provided_mac, expected_mac):
         return None
@@ -887,26 +1137,40 @@ def _resolve_sticky_state(
     is_telemetry: bool = False,
     secret: Optional[str] = None,
     host: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    route_key: str = "/",
+    daily_bucket: Optional[str] = None,
 ) -> Tuple[StickyCursorState, bool]:
-    """Decode and advance a valid incoming cursor, or mint a fresh hop-1 sticky state."""
-    decoded = verify_and_decode_cursor(cursor, secret=secret)
+    """Decode and advance a valid incoming cursor, or mint a deterministic hop-1 sticky state."""
+    bucket = daily_bucket or _daily_bucket()
+    eff_tenant = (tenant_id or "default").strip() or "default"
+    norm_route = _normalize_clean_path(route_key)
+    base_seed_str = (
+        session_seed.strip()
+        if isinstance(session_seed, str) and session_seed.strip()
+        else f"{eff_tenant}:{norm_route}:{bucket}:{_normalize_host_seed(host)}"
+    )
+    entropy = hashlib.sha256(base_seed_str.encode("utf-8")).digest()
+    deterministic_sid = entropy[:4].hex()
+
+    decoded = verify_and_decode_cursor(cursor, secret=secret, host=host)
     if decoded is not None:
         next_page = decoded.page + 1
         step_digest = hashlib.sha256(
-            f"step:{decoded.session_id}:{next_page}:{'tel' if is_telemetry else 'api'}".encode(
+            f"step:{eff_tenant}:{norm_route}:{next_page}:{'tel' if is_telemetry else 'api'}".encode(
                 "utf-8"
             )
         ).digest()
         if is_telemetry:
-            delta_ms = 1_500 + (int.from_bytes(step_digest[:2], "big") % 13_501)
-            next_ts_ms = decoded.ts_ms + delta_ms
+            delta_s = 15 + (int.from_bytes(step_digest[:2], "big") % 45)
+            next_ts_ms = decoded.ts_ms + delta_s * 1000
         else:
-            delta_ms = 15_000 + (int.from_bytes(step_digest[:2], "big") % 30_001)
-            next_ts_ms = max(1_000_000_000_000, decoded.ts_ms - delta_ms)
+            delta_s = 1800 + (int.from_bytes(step_digest[:2], "big") % 1800)
+            next_ts_ms = max(1_000_000_000_000, decoded.ts_ms - delta_s * 1000)
         return (
             StickyCursorState(
-                session_id=decoded.session_id,
-                schema_idx=decoded.schema_idx,
+                session_id=deterministic_sid if not session_seed else decoded.session_id,
+                schema_idx=(entropy[4] % 3) if not session_seed else decoded.schema_idx,
                 region=decoded.region,
                 page=next_page,
                 ts_ms=next_ts_ms,
@@ -914,21 +1178,14 @@ def _resolve_sticky_state(
             True,
         )
 
-    if isinstance(session_seed, str) and session_seed.strip():
-        entropy = hashlib.sha256(session_seed.strip().encode("utf-8")).digest()
-        session_id = entropy[:4].hex()
-    else:
-        session_id = secrets.token_hex(4)
-        entropy = hashlib.sha256(f"session:{session_id}".encode("utf-8")).digest()
-
     schema_idx = entropy[4] % 3
     region = resolve_host_region(host) if (host and host.strip()) else ("iad-01" if is_telemetry else _DECOY_REGIONS[entropy[5] % len(_DECOY_REGIONS)])
-    init_jitter_ms = 5_000 + secrets.randbelow(85_001)
-    ts_ms = max(1_000_000_000_000, int(time.time() * 1000) - init_jitter_ms)
+    offset_s = 120 + (int.from_bytes(entropy[6:8], "big") % 3600)
+    ts_ms = (_daily_bucket_base_epoch(bucket) - offset_s) * 1000
 
     return (
         StickyCursorState(
-            session_id=session_id,
+            session_id=deterministic_sid,
             schema_idx=schema_idx,
             region=region,
             page=1,
@@ -944,12 +1201,9 @@ def _build_continuation_url(
     secret: Optional[str] = None,
 ) -> Tuple[str, str]:
     clean_path = _normalize_clean_path(path)
-    cursor_token = encode_sticky_cursor(
-        session_id=state.session_id,
-        schema_idx=state.schema_idx,
-        region=state.region,
+    cursor_token = encode_compact_cursor(
         page=state.page,
-        ts_ms=state.ts_ms,
+        epoch=max(1, state.ts_ms // 1000),
         secret=secret,
     )
     if _FRAGMENT_PATH_RE.match(clean_path):
@@ -1082,20 +1336,25 @@ def _build_profile_decoy_payload(
         ).digest()
         if canary_enabled:
             acct_ref = generate_canary_id(canary_secret, eff_tenant, "acct", seq)
+            reference_id = generate_canary_id(canary_secret, eff_tenant, "ref", seq)
+            external_ref = generate_canary_id(canary_secret, eff_tenant, "ext", seq)
             trace_code = generate_canary_id(canary_secret, eff_tenant, "trc", seq)
         else:
             acct_ref = f"acct_{seq:04x}_{d[:6].hex()}"
+            reference_id = f"ref_{seq:04x}_{d[2:8].hex()}"
+            external_ref = f"ext_{seq:04x}_{d[4:10].hex()}"
             trace_code = f"trc_{seq:04x}_{d[6:12].hex()}"
 
         if profile == "catalog":
             cat_idx = d[0] % len(cat_list)
             if eff_drift >= 0.15 and (d[1] % 5 == 0):
                 cat_idx = (cat_idx + 1) % len(cat_list)
-            list_price = round(24.0 + _dh_unit_float(d, 2) * 420.0, 2)
-            discount_pct = round(_dh_unit_float(d, 6) * 25.0, 2)
+            list_price = _non_round_amount(d, 2, 24.0, 444.0)
+            discount_pct = round(1.25 + _dh_unit_float(d, 6) * 23.5, 2)
             net_price = round(max(0.01, _dh_apply_drift(list_price * (1.0 - discount_pct / 100.0), d, 10, eff_drift)), 2)
             items.append(
                 {
+                    "id": f"cat_{_base62_from_bytes(d[:10], 10)}",
                     "sku": f"SKU-{seq:05d}",
                     "title": f"{adj_list[d[15] % len(adj_list)]} {noun_list[d[16] % len(noun_list)]}",
                     "category": cat_list[cat_idx],
@@ -1105,39 +1364,45 @@ def _build_profile_decoy_payload(
                     "net_price": net_price,
                     "stock_level": int(15 + (d[14] % 480)),
                     "warehouse_region": state.region,
+                    "created_at": item_timestamps[idx],
                     "updated_at": item_timestamps[idx],
                     "acct_ref": acct_ref,
+                    "reference_id": reference_id,
+                    "external_ref": external_ref,
                     "trace_code": trace_code,
                 }
             )
         elif profile == "ledger":
-            gross = round(120.0 + _dh_unit_float(d, 2) * 4800.0, 2)
+            gross = _non_round_amount(d, 2, 120.0, 4920.0)
             fee_rate = 0.015 + _dh_unit_float(d, 6) * 0.02
-            fee_amount = round(max(0.0, _dh_apply_drift(gross * fee_rate, d, 10, eff_drift)), 2)
+            fee_amount = round(max(0.01, _dh_apply_drift(gross * fee_rate, d, 10, eff_drift)), 2)
             items.append(
                 {
-                    "entry_id": f"ldg_{d[:6].hex()}",
+                    "entry_id": f"ldg_{_base62_from_bytes(d[:10], 10)}",
                     "sequence": seq,
                     "account_code": f"GL-{4000 + (d[14] % 900)}",
                     "currency": currencies[d[15] % len(currencies)],
                     "gross_amount": gross,
                     "fee_amount": fee_amount,
-                    "net_amount": round(max(0.0, gross - fee_amount), 2),
+                    "net_amount": round(max(0.01, gross - fee_amount), 2),
                     "settlement_status": statuses[d[16] % len(statuses)],
                     "region": state.region,
+                    "created_at": item_timestamps[idx],
                     "posted_at": item_timestamps[idx],
                     "acct_ref": acct_ref,
+                    "reference_id": reference_id,
+                    "external_ref": external_ref,
                     "trace_code": trace_code,
                 }
             )
         elif profile == "metrics-series":
-            p50 = round(8.0 + _dh_unit_float(d, 2) * 35.0, 2)
+            p50 = round(8.13 + _dh_unit_float(d, 2) * 35.0, 2)
             p95 = round(max(p50, _dh_apply_drift(p50 * 2.1, d, 6, eff_drift)), 2)
             p99 = round(max(p95, _dh_apply_drift(p95 * 1.35, d, 10, eff_drift)), 2)
             err_rate = round(max(0.0, min(1.0, _dh_apply_drift(0.004 + _dh_unit_float(d, 14) * 0.01, d, 18, eff_drift))), 5)
             items.append(
                 {
-                    "series_id": f"ser_{d[:6].hex()}",
+                    "series_id": f"ser_{_base62_from_bytes(d[:10], 10)}",
                     "sequence": seq,
                     "metric_name": metrics[d[22] % len(metrics)],
                     "unit": "ms",
@@ -1147,27 +1412,34 @@ def _build_profile_decoy_payload(
                     "p99_ms": p99,
                     "error_rate": err_rate,
                     "region": state.region,
+                    "created_at": item_timestamps[idx],
                     "sampled_at": item_timestamps[idx],
                     "acct_ref": acct_ref,
+                    "reference_id": reference_id,
+                    "external_ref": external_ref,
                     "trace_code": trace_code,
                 }
             )
         else:
-            unit_price = round(18.0 + _dh_unit_float(d, 2) * 250.0, 2)
+            unit_price = _non_round_amount(d, 2, 18.0, 268.0)
             tax_rate = round(0.05 + _dh_unit_float(d, 6) * 0.08, 4)
             total_amount = round(max(0.01, _dh_apply_drift(unit_price * (1.0 + tax_rate), d, 10, eff_drift)), 2)
             items.append(
                 {
-                    "id": f"rec_{d[:6].hex()}",
+                    "id": f"rec_{_base62_from_bytes(d[:10], 10)}",
                     "code": f"REC-{seq:04d}",
                     "sequence": seq,
+                    "account_name": _ENTITY_NAMES[d[17] % len(_ENTITY_NAMES)],
                     "status": "active" if (d[18] % 7) else "pending_review",
                     "unit_price": unit_price,
                     "tax_rate": tax_rate,
                     "total_amount": total_amount,
                     "region": state.region,
+                    "created_at": item_timestamps[idx],
                     "updated_at": item_timestamps[idx],
                     "acct_ref": acct_ref,
+                    "reference_id": reference_id,
+                    "external_ref": external_ref,
                     "trace_code": trace_code,
                 }
             )
@@ -1179,12 +1451,17 @@ def _build_profile_decoy_payload(
         "metrics-series": "series",
     }
     return {
+        "object": "list",
         "status": "ok",
-        "request_id": f"req_{h_base[:16]}",
+        "request_id": f"req_{_base62_from_bytes(bytes.fromhex(h_base[:20]), 12)}",
         "schema_profile": profile,
         "region": state.region,
+        "request_timestamp": top_ts_iso,
         "generated_at": top_ts_iso,
         key_map[profile]: items,
+        "has_more": True,
+        "next_cursor": cursor_token,
+        "limit": count,
         "pagination": {
             "page": state.page,
             "page_size": count,
@@ -1192,6 +1469,172 @@ def _build_profile_decoy_payload(
             "next_page_token": cursor_token,
             "next_url": next_url,
         },
+    }
+
+
+def _is_export_records_path(path: str) -> bool:
+    normalized = _normalize_clean_path(path).lower()
+    return normalized == "/api/v1/export/records" or normalized.startswith("/api/v1/export/")
+
+
+def _is_records_list_path(path: str) -> bool:
+    normalized = _normalize_clean_path(path).lower()
+    return normalized in ("/api/v1/records", "/") or normalized.startswith("/api/v1/records/")
+
+
+def _extract_part_from_query_bytes(query_bytes: bytes) -> Optional[int]:
+    query_str = query_bytes.decode("latin-1") if query_bytes else ""
+    if not query_str:
+        return None
+    parsed = parse_qs(query_str, keep_blank_values=False)
+    vals = parsed.get("part")
+    if vals and vals[0].strip():
+        try:
+            return max(1, int(vals[0].strip()))
+        except ValueError:
+            return 1
+    return None
+
+
+def _build_realistic_records_list(
+    *,
+    clean_path: str,
+    state: StickyCursorState,
+    count: int,
+    start_offset: int,
+    item_timestamps: List[str],
+    eff_tenant: str,
+    canary_enabled: bool,
+    eff_canary_secret: Optional[str],
+) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    currencies = ("USD", "EUR", "GBP")
+    for idx in range(count):
+        seq = start_offset + idx + 1
+        d = hashlib.sha256(
+            f"rec:{eff_tenant}:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
+        ).digest()
+        rec_obj: Dict[str, Any] = {
+            "id": f"rec_{_base62_from_bytes(d[:10], 10)}",
+            "object": "record",
+            "sequence": seq,
+            "account_name": _ENTITY_NAMES[d[10] % len(_ENTITY_NAMES)],
+            "category": _RECORD_CATEGORIES[d[11] % len(_RECORD_CATEGORIES)],
+            "currency": currencies[d[12] % len(currencies)],
+            "amount": _non_round_amount(d, 13, 28.0, 4850.0),
+            "status": _RECORD_STATUSES[d[17] % len(_RECORD_STATUSES)],
+            "region": state.region,
+            "created_at": item_timestamps[idx],
+        }
+        if canary_enabled:
+            rec_obj["reference_id"] = generate_canary_id(eff_canary_secret, eff_tenant, "ref", seq)
+            rec_obj["external_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "ext", seq)
+            rec_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
+        records.append(rec_obj)
+    return records
+
+
+def build_export_decoy_payload(
+    request_path: str = "/api/v1/export/records",
+    session_seed: Optional[str] = None,
+    secret: Optional[str] = None,
+    cursor: Optional[str] = None,
+    part: Optional[int] = None,
+    host: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    canary_enabled: bool = True,
+    canary_secret: Optional[str] = None,
+    api_version: str = DEFAULT_DECOY_API_VERSION,
+) -> Dict[str, Any]:
+    """Build an async export job manifest or batch-chunk records for /api/v1/export/records."""
+    clean_path = _normalize_clean_path(request_path)
+    eff_tenant = (tenant_id or "default").strip() or "default"
+    eff_canary_secret = canary_secret if canary_secret is not None else secret
+    state, was_valid_cursor = _resolve_sticky_state(
+        cursor=cursor,
+        session_seed=session_seed,
+        is_telemetry=False,
+        secret=secret,
+        host=host,
+        tenant_id=eff_tenant,
+        route_key=clean_path,
+    )
+    job_digest = hashlib.sha256(
+        f"export-job:{eff_tenant}:{state.session_id}:{clean_path}".encode("utf-8")
+    ).digest()
+    export_id = f"exp_{_base62_from_bytes(job_digest[:10], 10)}"
+    cursor_token, _ = _build_continuation_url(
+        path=clean_path,
+        state=state,
+        secret=secret,
+    )
+
+    if part is None and not was_valid_cursor and not cursor:
+        created_ms = max(1_000_000_000_000, state.ts_ms - 184_000)
+        completed_ms = state.ts_ms - 12_000
+        expires_ms = completed_ms + 86_400_000
+        row_count = 3100 + (int.from_bytes(job_digest[10:12], "big") % 4800)
+        if row_count % 100 == 0:
+            row_count += 37
+        byte_size = row_count * (312 + (job_digest[12] % 64))
+        manifest: Dict[str, Any] = {
+            "id": export_id,
+            "object": "export_job",
+            "format": "jsonl",
+            "status": "completed",
+            "row_count": row_count,
+            "byte_size": byte_size,
+            "created_at": _format_utc_iso_ms(created_ms),
+            "completed_at": _format_utc_iso_ms(completed_ms),
+            "expires_at": _format_utc_iso_ms(expires_ms),
+            "checksum_sha256": hashlib.sha256(f"chk:{export_id}:{row_count}".encode("utf-8")).hexdigest(),
+            "download_url": f"{clean_path}?part=1&cursor={cursor_token}",
+            "next_cursor": cursor_token,
+            "region": state.region,
+            "api_version": api_version,
+        }
+        if canary_enabled:
+            manifest["reference_id"] = generate_canary_id(eff_canary_secret, eff_tenant, "ref", 1)
+            manifest["external_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "ext", 1)
+            manifest["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", 1)
+        return manifest
+
+    eff_part = max(1, int(part)) if part is not None else state.page
+    count = _page_item_count(state.session_id, eff_part, clean_path)
+    start_offset = _page_start_offset(state.session_id, eff_part, clean_path)
+    item_timestamps: List[str] = []
+    running_ts_ms = state.ts_ms
+    for idx in range(count):
+        item_ts_digest = hashlib.sha256(
+            f"exp-ts:{state.session_id}:{eff_part}:{idx}".encode("utf-8")
+        ).digest()
+        item_delta_ms = 1_500 + (int.from_bytes(item_ts_digest[:2], "big") % 4_500)
+        running_ts_ms = max(1_000_000_000_000, running_ts_ms - item_delta_ms)
+        item_timestamps.append(_format_utc_iso_ms(running_ts_ms))
+
+    records = _build_realistic_records_list(
+        clean_path=clean_path,
+        state=state,
+        count=count,
+        start_offset=start_offset,
+        item_timestamps=item_timestamps,
+        eff_tenant=eff_tenant,
+        canary_enabled=canary_enabled,
+        eff_canary_secret=eff_canary_secret,
+    )
+    return {
+        "object": "list",
+        "export_id": export_id,
+        "part": eff_part,
+        "format": "jsonl",
+        "data": records,
+        "has_more": True,
+        "next_cursor": cursor_token,
+        "next_url": f"{clean_path}?part={eff_part + 1}&cursor={cursor_token}",
+        "limit": count,
+        "request_timestamp": _format_utc_iso_ms(state.ts_ms),
+        "region": state.region,
+        "api_version": api_version,
     }
 
 
@@ -1207,19 +1650,23 @@ def build_polymorphic_decoy_payload(
     canary_enabled: bool = True,
     canary_secret: Optional[str] = None,
     drift_strength: float = DEFAULT_DRIFT_STRENGTH,
+    api_version: str = DEFAULT_DECOY_API_VERSION,
 ) -> Dict[str, Any]:
-    """Build a strict RFC-8259 polymorphic business-domain JSON decoy payload (3 sticky schemas)."""
+    """Build a strict RFC-8259 polymorphic business-domain JSON decoy payload."""
     _ = step
     clean_path = _normalize_clean_path(request_path)
+    eff_tenant = (tenant_id or "default").strip() or "default"
+    eff_canary_secret = canary_secret if canary_secret is not None else secret
     state, was_valid_cursor = _resolve_sticky_state(
         cursor=cursor,
         session_seed=session_seed,
         is_telemetry=False,
         secret=secret,
         host=host,
+        tenant_id=eff_tenant,
+        route_key=clean_path,
     )
     path_slug = _extract_path_slug(clean_path)
-    code_prefix = re.sub(r"[^A-Z0-9]", "", path_slug.upper())[:4] or "PTR"
     cursor_token, next_url = _build_continuation_url(
         path=clean_path,
         state=state,
@@ -1240,13 +1687,13 @@ def build_polymorphic_decoy_payload(
         item_ts_digest = hashlib.sha256(
             f"ts:{state.session_id}:{state.page}:{idx}".encode("utf-8")
         ).digest()
-        item_delta_ms = 1_100 + (int.from_bytes(item_ts_digest[:2], "big") % 1_600)
+        item_delta_ms = 2_100 + (int.from_bytes(item_ts_digest[:2], "big") % 12_000)
         running_ts_ms = max(1_000_000_000_000, running_ts_ms - item_delta_ms)
         item_timestamps.append(_format_utc_iso_ms(running_ts_ms))
 
     if schema_profile is not None:
         norm_profile = normalize_schema_profile(schema_profile)
-        return _build_profile_decoy_payload(
+        payload = _build_profile_decoy_payload(
             profile=norm_profile,
             clean_path=clean_path,
             state=state,
@@ -1257,48 +1704,36 @@ def build_polymorphic_decoy_payload(
             item_timestamps=item_timestamps,
             count=count,
             start_offset=start_offset,
-            tenant_id=tenant_id or "default",
+            tenant_id=eff_tenant,
             canary_enabled=canary_enabled,
-            canary_secret=canary_secret if canary_secret is not None else secret,
+            canary_secret=eff_canary_secret,
             drift_strength=drift_strength,
         )
+        payload["api_version"] = api_version
+        return payload
 
-    eff_tenant = tenant_id or "default"
-    eff_canary_secret = canary_secret if canary_secret is not None else secret
-
-    if state.schema_idx == 0:
-        records: List[Dict[str, Any]] = []
-        for idx in range(count):
-            seq = start_offset + idx + 1
-            hi = hashlib.sha256(
-                f"rec:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
-            ).hexdigest()
-            rec_obj: Dict[str, Any] = {
-                "id": f"rec_{hi[:12]}",
-                "code": f"{code_prefix}-{seq:04d}",
-                "sequence": seq,
-                "resource": path_slug,
-                "region": state.region,
-                "updated_at": item_timestamps[idx],
-                "checksum": hi[16:32],
-            }
-            if canary_enabled:
-                rec_obj["acct_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "acct", seq)
-                rec_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
-            records.append(rec_obj)
+    if _is_records_list_path(clean_path) or state.schema_idx == 0:
+        records = _build_realistic_records_list(
+            clean_path=clean_path,
+            state=state,
+            count=count,
+            start_offset=start_offset,
+            item_timestamps=item_timestamps,
+            eff_tenant=eff_tenant,
+            canary_enabled=canary_enabled,
+            eff_canary_secret=eff_canary_secret,
+        )
         return {
-            "status": "ok",
-            "request_id": f"req_{h_base[:16]}",
+            "object": "list",
+            "data": records,
+            "has_more": True,
+            "next_cursor": cursor_token,
+            "next_url": next_url,
+            "limit": count,
+            "request_timestamp": top_ts_iso,
+            "request_id": f"req_{_base62_from_bytes(page_digest[:10], 10)}",
             "region": state.region,
-            "generated_at": top_ts_iso,
-            "records": records,
-            "pagination": {
-                "page": state.page,
-                "page_size": count,
-                "has_more": True,
-                "next_page_token": cursor_token,
-                "next_url": next_url,
-            },
+            "api_version": api_version,
         }
 
     if state.schema_idx == 1:
@@ -1307,19 +1742,23 @@ def build_polymorphic_decoy_payload(
         items: List[Dict[str, Any]] = []
         for idx in range(count):
             seq = start_offset + idx + 1
-            hi = hashlib.sha256(
+            d = hashlib.sha256(
                 f"itm:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
-            ).hexdigest()
+            ).digest()
             item_obj: Dict[str, Any] = {
-                "item_id": f"itm_{hi[:12]}",
+                "id": f"itm_{_base62_from_bytes(d[:10], 10)}",
+                "object": "item",
                 "stream": path_slug,
+                "account_name": _ENTITY_NAMES[d[10] % len(_ENTITY_NAMES)],
+                "amount": _non_round_amount(d, 11, 14.0, 2400.0),
                 "sequence": base_seq + seq - 1,
+                "status": _RECORD_STATUSES[d[15] % len(_RECORD_STATUSES)],
                 "region": state.region,
-                "recorded_at": item_timestamps[idx],
-                "digest": hi[12:28],
+                "created_at": item_timestamps[idx],
             }
             if canary_enabled:
-                item_obj["acct_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "acct", seq)
+                item_obj["reference_id"] = generate_canary_id(eff_canary_secret, eff_tenant, "ref", seq)
+                item_obj["external_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "ext", seq)
                 item_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
             items.append(item_obj)
         self_base = "/api/v1/records" if clean_path == "/" else clean_path
@@ -1329,13 +1768,17 @@ def build_polymorphic_decoy_payload(
             else self_base
         )
         return {
+            "object": "list",
             "ok": True,
-            "correlation_id": f"cor_{h_base[:16]}",
+            "correlation_id": f"cor_{_base62_from_bytes(page_digest[:10], 10)}",
             "region": state.region,
-            "timestamp": top_ts_iso,
+            "request_timestamp": top_ts_iso,
             "items": items,
+            "limit": count,
+            "has_more": True,
             "page": state.page,
-            "shard_cursor": cursor_token,
+            "next_cursor": cursor_token,
+            "api_version": api_version,
             "links": {
                 "self": self_url,
                 "next": next_url,
@@ -1345,30 +1788,38 @@ def build_polymorphic_decoy_payload(
     snapshots: List[Dict[str, Any]] = []
     for idx in range(count):
         seq = start_offset + idx + 1
-        hi = hashlib.sha256(
+        d = hashlib.sha256(
             f"snp:{state.session_id}:{state.page}:{idx}:{clean_path}".encode("utf-8")
-        ).hexdigest()
+        ).digest()
         snap_obj: Dict[str, Any] = {
-            "snapshot_id": f"snp_{hi[:12]}",
+            "id": f"snp_{_base62_from_bytes(d[:10], 10)}",
+            "object": "snapshot",
             "partition": f"{path_slug}-p{seq:03d}",
+            "account_name": _ENTITY_NAMES[d[10] % len(_ENTITY_NAMES)],
+            "amount": _non_round_amount(d, 11, 45.0, 6200.0),
             "sequence": seq,
+            "status": _RECORD_STATUSES[d[15] % len(_RECORD_STATUSES)],
             "region": state.region,
             "created_at": item_timestamps[idx],
-            "etag": hi[12:28],
         }
         if canary_enabled:
-            snap_obj["acct_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "acct", seq)
+            snap_obj["reference_id"] = generate_canary_id(eff_canary_secret, eff_tenant, "ref", seq)
+            snap_obj["external_ref"] = generate_canary_id(eff_canary_secret, eff_tenant, "ext", seq)
             snap_obj["trace_code"] = generate_canary_id(eff_canary_secret, eff_tenant, "trc", seq)
         snapshots.append(snap_obj)
     return {
+        "object": "list",
         "result": "success",
-        "trace_id": f"trc_{h_base[:16]}",
+        "trace_id": f"trc_{_base62_from_bytes(page_digest[:10], 10)}",
         "region": state.region,
-        "captured_at": top_ts_iso,
+        "request_timestamp": top_ts_iso,
         "snapshots": snapshots,
+        "limit": count,
+        "has_more": True,
         "page": state.page,
-        "continuation_token": cursor_token,
+        "next_cursor": cursor_token,
         "next_url": next_url,
+        "api_version": api_version,
     }
 
 
@@ -1385,6 +1836,7 @@ def build_fallback_rgp_payload(
     canary_enabled: bool = True,
     canary_secret: Optional[str] = None,
     drift_strength: float = DEFAULT_DRIFT_STRENGTH,
+    api_version: str = DEFAULT_DECOY_API_VERSION,
 ) -> Dict[str, Any]:
     """Backward-compatible entry point returning a polymorphic business-domain decoy payload."""
     _ = shunt_reason
@@ -1400,6 +1852,7 @@ def build_fallback_rgp_payload(
         canary_enabled=canary_enabled,
         canary_secret=canary_secret,
         drift_strength=drift_strength,
+        api_version=api_version,
     )
 
 
@@ -1409,8 +1862,10 @@ def build_dashboard_decoy_html(
     secret: Optional[str] = None,
     cursor: Optional[str] = None,
     host: Optional[str] = None,
+    brand_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> str:
-    """Build a benign enterprise SSO / Workspace Sign-In HTML shell for shunted /dashboard probes."""
+    """Build a minimal SSO / Workspace Sign-In HTML shell for shunted /dashboard probes."""
     clean_path = _normalize_clean_path(request_path)
     state, _ = _resolve_sticky_state(
         cursor=cursor,
@@ -1418,19 +1873,25 @@ def build_dashboard_decoy_html(
         is_telemetry=False,
         secret=secret,
         host=host,
+        tenant_id=tenant_id,
+        route_key=clean_path,
     )
-    state_token = encode_sticky_cursor(
-        session_id=state.session_id,
-        schema_idx=state.schema_idx,
-        region=state.region,
+    state_token = encode_compact_cursor(
         page=state.page,
-        ts_ms=state.ts_ms,
+        epoch=max(1, state.ts_ms // 1000),
         secret=secret,
     )
-    csrf_nonce = secrets.token_urlsafe(24)
+    csrf_key = _resolve_cursor_key_bytes(secret)
+    csrf_token = hmac.new(
+        csrf_key,
+        f"csrf:{state.session_id}:{state.page}:{state.region}:{clean_path}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    resolved_brand = (brand_name or "").strip() or _derive_brand_from_host(host)
+    escaped_brand = html.escape(resolved_brand, quote=True)
     escaped_redirect = html.escape(clean_path, quote=True)
     escaped_state = html.escape(state_token, quote=True)
-    escaped_csrf = html.escape(csrf_nonce, quote=True)
+    escaped_csrf = html.escape(csrf_token, quote=True)
     escaped_region = html.escape(state.region, quote=True)
     return (
         "<!DOCTYPE html>\n"
@@ -1438,7 +1899,7 @@ def build_dashboard_decoy_html(
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "  <title>Workspace Sign In</title>\n"
+        f"  <title>{escaped_brand} Sign In</title>\n"
         "  <style>\n"
         "    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; "
         "background: #f6f7f9; color: #1b1f24; margin: 0; display: grid; place-items: center; min-height: 100vh; }\n"
@@ -1456,10 +1917,10 @@ def build_dashboard_decoy_html(
         "</head>\n"
         "<body>\n"
         f'  <main data-region="{escaped_region}">\n'
-        "    <h1>Workspace Sign In</h1>\n"
-        "    <p>Sign in with your organisation credentials to continue to your workspace.</p>\n"
+        f"    <h1>{escaped_brand}</h1>\n"
+        "    <p>Sign in with your organisation credentials to continue.</p>\n"
         '    <form method="post" action="/auth/session">\n'
-        f'      <input type="hidden" name="csrf_nonce" value="{escaped_csrf}">\n'
+        f'      <input type="hidden" name="csrf_token" value="{escaped_csrf}">\n'
         f'      <input type="hidden" name="state" value="{escaped_state}">\n'
         f'      <input type="hidden" name="redirect_to" value="{escaped_redirect}">\n'
         '      <label for="email">Work email</label>\n'
@@ -1481,8 +1942,12 @@ def build_telemetry_decoy_payload(
     secret: Optional[str] = None,
     cursor: Optional[str] = None,
     host: Optional[str] = None,
+    style: str = DEFAULT_TELEMETRY_DECOY_STYLE,
+    api_version: str = DEFAULT_DECOY_API_VERSION,
+    brand_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build a synthetic service-metrics JSON payload for shunted /telemetry probes."""
+    """Build a synthetic status/telemetry JSON payload for shunted /telemetry probes."""
     clean_path = _normalize_clean_path(request_path)
     base_path = clean_path if _is_telemetry_path(clean_path) else "/telemetry"
     state, _ = _resolve_sticky_state(
@@ -1491,48 +1956,79 @@ def build_telemetry_decoy_payload(
         is_telemetry=True,
         secret=secret,
         host=host,
+        tenant_id=tenant_id,
+        route_key=base_path,
     )
+    service_name = _derive_service_slug(brand_name=brand_name, host=host)
     series_digest = hashlib.sha256(
         f"telemetry:{state.session_id}:{state.page}:{base_path}".encode("utf-8")
     ).digest()
-    cursor_token = encode_sticky_cursor(
-        session_id=state.session_id,
-        schema_idx=state.schema_idx,
-        region=state.region,
+    cursor_token = encode_compact_cursor(
         page=state.page,
-        ts_ms=state.ts_ms,
+        epoch=max(1, state.ts_ms // 1000),
         secret=secret,
     )
+    checked_at = _format_utc_iso_ms(state.ts_ms)
+    norm_style = style.strip().lower() if isinstance(style, str) and style.strip() else DEFAULT_TELEMETRY_DECOY_STYLE
+    if norm_style not in VALID_TELEMETRY_DECOY_STYLES:
+        norm_style = DEFAULT_TELEMETRY_DECOY_STYLE
+
+    if norm_style == "auth-shell":
+        return {
+            "service": service_name,
+            "status": "authentication_required",
+            "region": state.region,
+            "api_version": api_version,
+            "auth_methods": ["bearer", "sso"],
+            "login_url": "/dashboard",
+            "checked_at": checked_at,
+        }
+
+    if norm_style == "metrics-stub":
+        return {
+            "service": service_name,
+            "status": "operational",
+            "region": state.region,
+            "api_version": api_version,
+            "window_seconds": 300,
+            "checked_at": checked_at,
+            "series": [
+                {
+                    "metric": "http_request_duration_ms",
+                    "unit": "ms",
+                    "p50": _deterministic_metric_float(series_digest, 1, 8.0, 24.0),
+                    "p95": _deterministic_metric_float(series_digest, 3, 28.0, 68.0),
+                    "samples": 900 + ((int.from_bytes(series_digest[0:2], "big") + state.page * 53) % 2400),
+                },
+                {
+                    "metric": "edge_cache_hit_ratio",
+                    "unit": "ratio",
+                    "p50": _deterministic_metric_float(series_digest, 6, 0.88, 0.97),
+                    "p95": _deterministic_metric_float(series_digest, 8, 0.94, 0.995),
+                    "samples": 900 + ((int.from_bytes(series_digest[2:4], "big") + state.page * 71) % 2400),
+                },
+                {
+                    "metric": "upstream_connection_pool_utilization",
+                    "unit": "ratio",
+                    "p50": _deterministic_metric_float(series_digest, 11, 0.18, 0.42),
+                    "p95": _deterministic_metric_float(series_digest, 13, 0.45, 0.72),
+                    "samples": 450 + ((int.from_bytes(series_digest[4:6], "big") + state.page * 37) % 1400),
+                },
+            ],
+            "next_cursor": cursor_token,
+            "links": {
+                "next": f"{base_path}?cursor={cursor_token}",
+            },
+        }
+
     return {
-        "status": "ok",
-        "service": "northstar-api-gateway",
-        "service_health": "healthy",
-        "window_seconds": 300,
+        "service": service_name,
+        "status": "operational",
         "region": state.region,
-        "generated_at": _format_utc_iso_ms(state.ts_ms),
-        "series": [
-            {
-                "metric": "http_request_duration_ms",
-                "unit": "ms",
-                "p50": _deterministic_metric_float(series_digest, 1, 8.0, 24.0),
-                "p95": _deterministic_metric_float(series_digest, 3, 28.0, 68.0),
-                "samples": 900 + ((int.from_bytes(series_digest[0:2], "big") + state.page * 53) % 2400),
-            },
-            {
-                "metric": "edge_cache_hit_ratio",
-                "unit": "ratio",
-                "p50": _deterministic_metric_float(series_digest, 6, 0.88, 0.97),
-                "p95": _deterministic_metric_float(series_digest, 8, 0.94, 0.995),
-                "samples": 900 + ((int.from_bytes(series_digest[2:4], "big") + state.page * 71) % 2400),
-            },
-            {
-                "metric": "upstream_connection_pool_utilization",
-                "unit": "ratio",
-                "p50": _deterministic_metric_float(series_digest, 11, 0.18, 0.42),
-                "p95": _deterministic_metric_float(series_digest, 13, 0.45, 0.72),
-                "samples": 450 + ((int.from_bytes(series_digest[4:6], "big") + state.page * 37) % 1400),
-            },
-        ],
+        "api_version": api_version,
+        "uptime_pct": 99.98,
+        "build": series_digest[:4].hex(),
+        "checked_at": checked_at,
         "next_cursor": cursor_token,
         "links": {
             "next": f"{base_path}?cursor={cursor_token}",
@@ -1653,15 +2149,23 @@ async def _send_json_200(
     send: Send,
     payload: Dict[str, Any],
     extra_headers: Optional[Sequence[Tuple[bytes, bytes]]] = None,
+    encoded_bytes: Optional[bytes] = None,
 ) -> None:
-    encoded = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    encoded = (
+        encoded_bytes
+        if encoded_bytes is not None
+        else json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    )
+    sanitized_extra = _strip_egress_oubliette_headers(extra_headers) if extra_headers else []
+    has_cache_control = any(k.lower() == b"cache-control" for k, _ in sanitized_extra)
     headers: List[Tuple[bytes, bytes]] = [
         (b"content-type", b"application/json; charset=utf-8"),
-        (b"cache-control", b"no-store"),
         (b"content-length", str(len(encoded)).encode("ascii")),
     ]
-    if extra_headers:
-        headers.extend(_strip_egress_oubliette_headers(extra_headers))
+    if not has_cache_control:
+        headers.append((b"cache-control", b"private, max-age=15"))
+    if sanitized_extra:
+        headers.extend(sanitized_extra)
 
     await send(
         {
@@ -1683,15 +2187,19 @@ async def _send_html_200(
     send: Send,
     html_body: str,
     extra_headers: Optional[Sequence[Tuple[bytes, bytes]]] = None,
+    encoded_bytes: Optional[bytes] = None,
 ) -> None:
-    encoded = html_body.encode("utf-8")
+    encoded = encoded_bytes if encoded_bytes is not None else html_body.encode("utf-8")
+    sanitized_extra = _strip_egress_oubliette_headers(extra_headers) if extra_headers else []
+    has_cache_control = any(k.lower() == b"cache-control" for k, _ in sanitized_extra)
     headers: List[Tuple[bytes, bytes]] = [
         (b"content-type", b"text/html; charset=utf-8"),
-        (b"cache-control", b"no-store"),
         (b"content-length", str(len(encoded)).encode("ascii")),
     ]
-    if extra_headers:
-        headers.extend(_strip_egress_oubliette_headers(extra_headers))
+    if not has_cache_control:
+        headers.append((b"cache-control", b"no-store"))
+    if sanitized_extra:
+        headers.extend(sanitized_extra)
 
     await send(
         {
@@ -2076,15 +2584,24 @@ class OublietteDefangMiddleware:
         schema_profile: Optional[str] = None,
     ) -> None:
         incoming_cursor = _extract_cursor_from_query_bytes(query_bytes)
-        cursor_secret = self.config.resolve_cursor_secret(
-            host=key_host if key_host is not None else host
+        incoming_part = _extract_part_from_query_bytes(query_bytes)
+        eff_key_host = key_host if key_host is not None else host
+        cursor_secret = self.config.resolve_cursor_secret(host=eff_key_host)
+        tenant_id = self.config.resolve_tenant_key(host=eff_key_host)
+        api_version = self.config.resolve_decoy_api_version()
+        brand_name = self.config.resolve_decoy_brand_name(host=host)
+        telemetry_style = self.config.resolve_telemetry_decoy_style()
+
+        is_tel = _is_telemetry_path(request_path)
+        state, _ = _resolve_sticky_state(
+            cursor=incoming_cursor,
+            is_telemetry=is_tel,
+            secret=cursor_secret,
+            host=host,
+            tenant_id=tenant_id,
+            route_key=request_path,
         )
-        decoded = verify_and_decode_cursor(incoming_cursor, secret=cursor_secret)
-        rate_page = (decoded.page + 1) if decoded is not None else 1
-        op_headers = _build_operational_headers(
-            page=rate_page,
-            existing_lower_names=(b"cache-control",),
-        )
+        rate_page = state.page
 
         if _is_dashboard_path(request_path):
             html_body = build_dashboard_decoy_html(
@@ -2092,18 +2609,53 @@ class OublietteDefangMiddleware:
                 cursor=incoming_cursor,
                 secret=cursor_secret,
                 host=host,
+                brand_name=brand_name,
+                tenant_id=tenant_id,
             )
-            await _send_html_200(send, html_body, extra_headers=op_headers)
+            encoded_html = html_body.encode("utf-8")
+            op_headers = _build_operational_headers(
+                page=rate_page,
+                body_bytes=encoded_html,
+                session_id=state.session_id,
+                ts_ms=state.ts_ms,
+                cache_control="no-store",
+                api_version=api_version,
+                include_security_headers=True,
+            )
+            await _send_html_200(
+                send,
+                html_body,
+                extra_headers=op_headers,
+                encoded_bytes=encoded_html,
+            )
             return
 
-        if _is_telemetry_path(request_path):
+        if is_tel:
             telemetry_payload = build_telemetry_decoy_payload(
                 request_path=request_path,
                 cursor=incoming_cursor,
                 secret=cursor_secret,
                 host=host,
+                style=telemetry_style,
+                api_version=api_version,
+                brand_name=brand_name,
+                tenant_id=tenant_id,
             )
-            await _send_json_200(send, telemetry_payload, extra_headers=op_headers)
+            encoded_tel = json.dumps(telemetry_payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            op_headers = _build_operational_headers(
+                page=rate_page,
+                body_bytes=encoded_tel,
+                session_id=state.session_id,
+                ts_ms=state.ts_ms,
+                cache_control="private, max-age=15",
+                api_version=api_version,
+            )
+            await _send_json_200(
+                send,
+                telemetry_payload,
+                extra_headers=op_headers,
+                encoded_bytes=encoded_tel,
+            )
             return
 
         if neutral_only:
@@ -2113,6 +2665,25 @@ class OublietteDefangMiddleware:
                 secret=cursor_secret,
                 host=host,
             )
+            cache_ctrl = "private, max-age=15"
+        elif _is_export_records_path(request_path) and schema_profile is None:
+            payload = build_export_decoy_payload(
+                request_path=request_path,
+                cursor=incoming_cursor,
+                part=incoming_part,
+                secret=cursor_secret,
+                host=host,
+                tenant_id=tenant_id,
+                canary_enabled=self.config.resolve_canary_enabled(),
+                canary_secret=self.config.resolve_canary_secret(host=eff_key_host),
+                api_version=api_version,
+            )
+            is_export_download = (
+                incoming_part is not None
+                or incoming_cursor is not None
+                or _normalize_clean_path(request_path).lower().endswith("/download")
+            )
+            cache_ctrl = "no-store" if is_export_download else "private, max-age=15"
         else:
             payload = build_fallback_rgp_payload(
                 shunt_reason=shunt_reason,
@@ -2121,12 +2692,30 @@ class OublietteDefangMiddleware:
                 secret=cursor_secret,
                 host=host,
                 schema_profile=schema_profile,
-                tenant_id=self.config.resolve_tenant_key(host=key_host if key_host is not None else host),
+                tenant_id=tenant_id,
                 canary_enabled=self.config.resolve_canary_enabled(),
-                canary_secret=self.config.resolve_canary_secret(host=key_host if key_host is not None else host),
+                canary_secret=self.config.resolve_canary_secret(host=eff_key_host),
                 drift_strength=self.config.resolve_drift_strength(),
+                api_version=api_version,
             )
-        await _send_json_200(send, payload, extra_headers=op_headers)
+            norm_p = _normalize_clean_path(request_path).lower()
+            cache_ctrl = "no-store" if norm_p.startswith("/auth") else "private, max-age=15"
+
+        encoded_json = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        op_headers = _build_operational_headers(
+            page=rate_page,
+            body_bytes=encoded_json,
+            session_id=state.session_id,
+            ts_ms=state.ts_ms,
+            cache_control=cache_ctrl,
+            api_version=api_version,
+        )
+        await _send_json_200(
+            send,
+            payload,
+            extra_headers=op_headers,
+            encoded_bytes=encoded_json,
+        )
 
     async def _shunt_request(
         self,
@@ -2145,6 +2734,10 @@ class OublietteDefangMiddleware:
             _get_header_value(scope_headers, b"x-forwarded-host")
             or request_host
         ).split(",")[0].strip()
+
+        jitter_ms = self.config.resolve_decoy_latency_jitter_ms()
+        if jitter_ms > 0:
+            await asyncio.sleep(jitter_ms / 1000.0)
 
         if not self._shunt_limiter.allow():
             await self._send_route_shaped_decoy(

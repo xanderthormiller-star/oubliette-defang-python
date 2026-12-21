@@ -2,6 +2,12 @@
 
 Drop-in ASGI defensive shunt middleware for **FastAPI, Starlette, Litestar, and Django ASGI** backed by **SiSu Oubliette** (`https://sandbox.getoubliette.com`). Approved agents reach your API; rogue agents receive an ordinary `200 OK` and are diverted into a deterministic tar pit they cannot escape, so they never learn they were caught.
 
+## What's New in v1.7.0
+
+- **Route-Specific Realism & Neutral Branding**: Removed all hardcoded `"Northstar"` / `"Oubliette"` branding from `/dashboard`, `/telemetry`, and decoy payloads. Configure `decoy_brand_name` (`DECOY_BRAND_NAME`) or let it derive neutrally from the `Host` header (fallback `"API Workspace"`), along with `telemetry_decoy_style` (`TELEMETRY_DECOY_STYLE`: `"status-summary"` default, `"auth-shell"`, `"metrics-stub"`), `decoy_api_version` (`DECOY_API_VERSION`, default `"2026-04-01"`), and `decoy_latency_jitter_ms` (`DECOY_LATENCY_JITTER_MS`, default `"0"`).
+- **Differentiated Endpoints**: `/api/v1/records` returns a paginated `object: "list"` envelope with base62 IDs (`rec_...`), non-round amounts, and monotonically descending ISO-8601 UTC timestamps; `/api/v1/export/records` returns an `export_job` manifest and `?part=`/`?cursor=` batch chunks; `/dashboard` renders a minimal SSO shell with deterministic `csrf_token` and `X-Frame-Options: DENY`, `Content-Security-Policy`, and `Referrer-Policy`.
+- **Production Headers, Compact Cursors & Provenance Canaries**: Emits `X-Request-Id`, deterministic `ETag`, `Last-Modified`, `Vary: Accept-Encoding, Authorization`, `RateLimit-Limit`/`RateLimit-Remaining`/`RateLimit-Reset`, `X-Content-Type-Options: nosniff`, `Cache-Control`, and `X-Api-Version` while stripping all `X-Oubliette-*` headers on ingress and egress. Compact `base64url` `?cursor=` tokens (`{"p": <page>, "t": <epoch>, "s": <8-byte-hmac-tag>}`) and non-repeating `reference_id`/`external_ref`/`trace_code` canaries verified by `oubliette_defang.canary.verify_canary`.
+
 ## What's New in v1.6.0
 
 - **Dual-Horizon Schema Profiles (`schema_profile`)**: Configure `schema_profile` (`generic-api`, `catalog`, `ledger`, `metrics-series`) on `OublietteConfig` or via `OUBLIETTE_SCHEMA_PROFILE`, and forward `X-SiSu-Schema-Profile` when `decoy_execution="remote"`.
