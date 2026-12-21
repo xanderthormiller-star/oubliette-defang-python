@@ -18,13 +18,14 @@ TEST_TENANT = "test-tenant-key"
 TEST_SECRET = "test-cursor-secret"
 
 
-def _make_config() -> OublietteConfig:
+def _make_config(oubliette_mode: str = "api-closed") -> OublietteConfig:
     return OublietteConfig(
         expected_token=TEST_TOKEN,
         tenant_key=TEST_TENANT,
         cursor_secret=TEST_SECRET,
         sandbox_url="",
         auth_401_on_expired=True,
+        oubliette_mode=oubliette_mode,
     )
 
 

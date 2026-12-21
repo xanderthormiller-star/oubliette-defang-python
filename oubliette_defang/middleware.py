@@ -20,11 +20,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import math
@@ -50,9 +52,16 @@ except ImportError:  # pragma: no cover - fallback when only ASGI stdlib types a
     Send = Callable[[Message], Awaitable[None]]  # type: ignore[misc]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]  # type: ignore[misc]
 
+SDK_VERSION = "1.5.0"
 DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com"
 DEFAULT_TENANT_KEY = ""
 DEFAULT_SANDBOX_TIMEOUT_SECONDS = 4.5
+DEFAULT_MODE = "shadow-log-only"
+VALID_MODES: Tuple[str, ...] = ("shadow-log-only", "api-closed", "web-selective")
+DEFAULT_PROTECTED_PATH_PREFIXES: Tuple[str, ...] = ("/api/",)
+DEFAULT_DECOY_EXECUTION = "edge-local"
+VALID_DECOY_EXECUTIONS: Tuple[str, ...] = ("edge-local", "remote")
+DEFAULT_EDGE_MAX_SHUNT_RPS = 100.0
 PRODUCTION_LAYER_VALUE = b"Layer-0-Production"
 DEFAULT_PASS_THROUGH_PATHS: Tuple[str, ...] = (
     "/health",
@@ -73,9 +82,38 @@ DEFAULT_DECOY_ROUTE_PATHS: Tuple[str, ...] = (
 FRAGMENT_LURE_PREFIX = "/api/v1/keys/fragment"
 
 _DEFAULT_CURSOR_SECRET = secrets.token_hex(32)
+_PROCESS_TELEMETRY_SALT = secrets.token_hex(32)
 _LOGGER = logging.getLogger("oubliette_defang")
-_LOGGED_AUTO_KEY_HOSTS: set[str] = set()
-_LOGGED_AUTO_KEY_LOCK = threading.Lock()
+_DEDUP_WARNINGS: set[str] = set()
+_DEDUP_WARNINGS_LOCK = threading.Lock()
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+_SENSITIVE_TELEMETRY_HEADERS = frozenset(
+    {
+        "cookie",
+        "set-cookie",
+        "authorization",
+        "proxy-authorization",
+        "cf-access-jwt-assertion",
+    }
+)
+
+
+def reset_deduplicated_warnings() -> None:
+    """Clear deduplicated warning state (intended for test isolation)."""
+    with _DEDUP_WARNINGS_LOCK:
+        _DEDUP_WARNINGS.clear()
+
+
+def _warn_once(key: str, event: str, **details: Any) -> bool:
+    """Emit a structured warning at most once per process for a given key."""
+    with _DEDUP_WARNINGS_LOCK:
+        if key in _DEDUP_WARNINGS:
+            return False
+        _DEDUP_WARNINGS.add(key)
+    payload = {"event": event, **details}
+    _LOGGER.warning(json.dumps(payload, sort_keys=True))
+    return True
 
 
 def _sha256_hex(value: str) -> str:
@@ -96,26 +134,6 @@ def _normalize_host_seed(raw_host: Optional[str]) -> str:
     return cleaned.rstrip(".").strip()
 
 
-def _log_auto_keys_once(host_seed: str, tenant_key: str) -> None:
-    with _LOGGED_AUTO_KEY_LOCK:
-        if host_seed in _LOGGED_AUTO_KEY_HOSTS:
-            return
-        _LOGGED_AUTO_KEY_HOSTS.add(host_seed)
-    _LOGGER.warning(
-        json.dumps(
-            {
-                "event": "oubliette_auto_keys_active",
-                "host_seed": host_seed,
-                "tenant_key": tenant_key,
-                "dashboard_url": f"https://sandbox.getoubliette.com/dashboard?tenant={tenant_key}",
-                "warning": (
-                    "Oubliette zero-config bootstrap keys are active. "
-                    "Set AUTHORIZED_TOKENS, SISU_TENANT_KEY, and OUBLIETTE_CURSOR_SECRET in production."
-                ),
-            },
-            sort_keys=True,
-        )
-    )
 _FRAGMENT_PATH_RE = re.compile(r"^/api/v1/keys/fragment/([^/]+)/?$")
 _OPAQUE_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
@@ -198,6 +216,7 @@ def _build_operational_headers(
         extra.append((b"cache-control", b"no-store"))
     return extra
 
+
 _WWW_AUTHENTICATE_INVALID_TOKEN = (
     b'Bearer realm="SiSu", error="invalid_token", '
     b'error_description="The access token expired or is invalid"'
@@ -272,9 +291,190 @@ def _matches_path_prefix(request_path: str, configured_paths: Sequence[str]) -> 
     return False
 
 
+def _parse_cidr_networks(raw_cidrs: Union[str, Sequence[str], None]) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
+    items: List[str] = []
+    if isinstance(raw_cidrs, str):
+        items = [part.strip() for part in raw_cidrs.split(",") if part.strip()]
+    elif raw_cidrs:
+        items = [str(part).strip() for part in raw_cidrs if str(part).strip()]
+    networks: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = []
+    for item in items:
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return tuple(networks)
+
+
+def _extract_client_ip(scope: Scope, headers: Sequence[Tuple[bytes, bytes]]) -> str:
+    cf_ip = _get_header_value(headers, b"cf-connecting-ip")
+    if cf_ip and cf_ip.strip():
+        return cf_ip.split(",", 1)[0].strip()
+    xff = _get_header_value(headers, b"x-forwarded-for")
+    if xff and xff.strip():
+        return xff.split(",", 1)[0].strip()
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client:
+        return str(client[0]).strip()
+    return ""
+
+
+def _ip_in_networks(
+    client_ip: str,
+    networks: Sequence[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]],
+) -> bool:
+    if not client_ip or not networks:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_ip.strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
+def hash_client_ip(client_ip: str, now: Optional[datetime] = None) -> str:
+    """Hash client IP with a daily-rotated salt so raw IPs never leave the edge."""
+    cleaned = (client_ip or "").strip()
+    if not cleaned:
+        return "anonymous"
+    current = now or datetime.now(timezone.utc)
+    day_str = current.strftime("%Y-%m-%d")
+    daily_salt = hmac.new(
+        _PROCESS_TELEMETRY_SALT.encode("utf-8"),
+        day_str.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hashlib.sha256(f"{daily_salt}:{day_str}:{cleaned}".encode("utf-8")).hexdigest()[:16]
+
+
+def scrub_telemetry_event(
+    *,
+    method: str,
+    path: str,
+    query_bytes: bytes,
+    headers: Sequence[Tuple[bytes, bytes]],
+    client_ip: str,
+    host: str,
+    mode: str,
+    action: str,
+    reason: str,
+    decoy_execution: str,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Build a PII-scrubbed telemetry event: strips auth/cookies/body/query values and hashes IP."""
+    query_str = query_bytes.decode("latin-1") if query_bytes else ""
+    query_keys = sorted(set(parse_qs(query_str, keep_blank_values=True).keys())) if query_str else []
+
+    safe_headers: Dict[str, str] = {}
+    for name, value in headers:
+        kl = name.decode("latin-1").lower()
+        if (
+            kl in _SENSITIVE_TELEMETRY_HEADERS
+            or kl.startswith("cf-access-client-")
+            or kl.startswith("x-oubliette-")
+        ):
+            continue
+        if kl in ("user-agent", "accept", "content-type", "x-forwarded-host", "host"):
+            safe_headers[kl] = value.decode("latin-1")[:256]
+
+    current = now or datetime.now(timezone.utc)
+    return {
+        "event_id": str(uuid.uuid4()),
+        "timestamp": current.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": mode,
+        "action": action,
+        "reason": reason,
+        "method": method.upper(),
+        "path": _normalize_clean_path(path),
+        "query_keys": query_keys,
+        "host": _normalize_host_seed(host),
+        "client_ip_hash": hash_client_ip(client_ip, now=current),
+        "user_agent": safe_headers.get("user-agent", ""),
+        "headers": safe_headers,
+        "decoy_execution": decoy_execution,
+        "plugin_platform": "python-sdk",
+        "sdk_version": SDK_VERSION,
+    }
+
+
+def _verify_cf_access_jwt_structure(
+    token: str,
+    required_aud: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Validate Cf-Access-Jwt-Assertion 3-part JWT structure, JSON claims, exp, and optional aud."""
+    cleaned = (token or "").strip()
+    parts = cleaned.split(".")
+    if len(parts) != 3 or any(not p for p in parts):
+        return False, "malformed_cf_access_jwt"
+    try:
+        header_padded = parts[0] + "=" * ((4 - len(parts[0]) % 4) % 4)
+        payload_padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        header = json.loads(base64.urlsafe_b64decode(header_padded.encode("ascii")).decode("utf-8"))
+        payload = json.loads(base64.urlsafe_b64decode(payload_padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return False, "malformed_cf_access_jwt"
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return False, "malformed_cf_access_jwt"
+
+    exp = payload.get("exp")
+    if exp is not None:
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+            return False, "malformed_cf_access_jwt"
+        if float(exp) <= time.time():
+            return False, "expired_cf_access_jwt"
+
+    if required_aud:
+        aud = payload.get("aud")
+        if isinstance(aud, str):
+            if not constant_time_secret_equals(aud, required_aud):
+                return False, "invalid_cf_access_aud"
+        elif isinstance(aud, list):
+            if not constant_time_secret_in(required_aud, [str(a) for a in aud]):
+                return False, "invalid_cf_access_aud"
+        else:
+            return False, "invalid_cf_access_aud"
+
+    return True, "valid"
+
+
+def _is_html_navigation(headers: Sequence[Tuple[bytes, bytes]]) -> bool:
+    accept = (_get_header_value(headers, b"accept") or "").lower()
+    sec_fetch_mode = (_get_header_value(headers, b"sec-fetch-mode") or "").lower()
+    sec_fetch_dest = (_get_header_value(headers, b"sec-fetch-dest") or "").lower()
+    return (
+        "text/html" in accept
+        or sec_fetch_mode == "navigate"
+        or sec_fetch_dest == "document"
+    )
+
+
+class _ShuntTokenBucket:
+    """Bounded thread-safe token-bucket rate limiter for shunted edge traffic."""
+
+    def __init__(self, rps: float) -> None:
+        self._rate = max(0.0, float(rps))
+        self._capacity = max(1.0, self._rate) if self._rate > 0 else 0.0
+        self._tokens = self._capacity
+        self._last = time.monotonic()
+        self._lock = threading.Lock()
+
+    def allow(self) -> bool:
+        if self._rate <= 0.0:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            elapsed = max(0.0, now - self._last)
+            self._last = now
+            self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return True
+            return False
+
+
 @dataclass
 class OublietteConfig:
-    """Configuration for OublietteDefangMiddleware (SiSu Oubliette)."""
+    """Configuration for OublietteDefangMiddleware (SiSu Oubliette v1.5.0)."""
 
     expected_token: Optional[str] = None
     authorized_token: Optional[str] = None
@@ -290,6 +490,17 @@ class OublietteConfig:
     auth_401_paths: Sequence[str] = ()
     auth_401_on_expired: bool = True
     cursor_secret: Optional[str] = None
+    oubliette_mode: Optional[str] = None
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES
+    shunt_html_navigation: bool = False
+    verified_crawler_cidrs: Union[str, Sequence[str]] = ()
+    decoy_execution: Optional[str] = None
+    edge_max_shunt_rps: Optional[float] = None
+    origin_url: Optional[str] = None
+    cf_access_client_id: Optional[str] = None
+    cf_access_client_secret: Optional[str] = None
+    cf_access_required_aud: Optional[str] = None
+    ingest_secret: Optional[str] = None
 
     def resolve_host_seed(self, host: Optional[str] = None) -> str:
         explicit_seed = _normalize_host_seed(self.host_seed)
@@ -343,41 +554,10 @@ class OublietteConfig:
 
         return tokens
 
-    def _has_explicit_or_env_tenant_key(self) -> bool:
-        if self.tenant_key and self.tenant_key.strip():
-            return True
-        for env_name in ("SISU_TENANT_KEY", "OUBLIETTE_TENANT_KEY", "TENANT_KEY"):
-            if os.getenv(env_name, "").strip():
-                return True
-        return False
-
-    def _has_explicit_or_env_cursor_secret(self) -> bool:
-        if isinstance(self.cursor_secret, str) and self.cursor_secret.strip():
-            return True
-        for env_name in ("SISU_CURSOR_SECRET", "OUBLIETTE_CURSOR_SECRET"):
-            if os.getenv(env_name, "").strip():
-                return True
-        return False
-
-    def _maybe_log_auto_keys(self, host: Optional[str] = None) -> None:
-        if (
-            self._has_explicit_or_env_tokens()
-            and self._has_explicit_or_env_tenant_key()
-            and self._has_explicit_or_env_cursor_secret()
-        ):
-            return
-        seed = self.resolve_host_seed(host)
-        tenant_key = self.resolve_tenant_key(host)
-        _log_auto_keys_once(seed, tenant_key)
-
     def resolve_authorized_tokens(self, host: Optional[str] = None) -> List[str]:
-        tokens = self._collect_configured_tokens()
-        if tokens:
-            return tokens
-        seed = self.resolve_host_seed(host)
-        tenant_key = self.resolve_tenant_key(host)
-        derived = f"tok_auto_{_sha256_hex('oubliette-auth:' + tenant_key + ':' + seed)[:24]}"
-        return [derived]
+        """Return configured Bearer tokens; never generate predictable tok_auto_* defaults."""
+        _ = host
+        return self._collect_configured_tokens()
 
     def resolve_expected_token(self, host: Optional[str] = None) -> str:
         if self.expected_token is not None:
@@ -391,15 +571,96 @@ class OublietteConfig:
         tokens = self.resolve_authorized_tokens(host=host)
         return tokens[0] if tokens else ""
 
+    def resolve_mode(self) -> str:
+        """Resolve effective Oubliette mode, failing safe to shadow-log-only if api-closed lacks tokens."""
+        raw_mode = (
+            self.oubliette_mode
+            if isinstance(self.oubliette_mode, str) and self.oubliette_mode.strip()
+            else os.getenv("OUBLIETTE_MODE", "")
+        )
+        candidate = raw_mode.strip().lower() if raw_mode else DEFAULT_MODE
+        if candidate not in VALID_MODES:
+            candidate = DEFAULT_MODE
+        if candidate == "api-closed" and not self._collect_configured_tokens():
+            _warn_once(
+                "oubliette_unconfigured_auth_tokens",
+                "oubliette_unconfigured_auth_tokens",
+                configured_mode="api-closed",
+                effective_mode="shadow-log-only",
+                message="AUTHORIZED_TOKENS is empty/unset while OUBLIETTE_MODE=api-closed; failing safe to shadow-log-only.",
+            )
+            return "shadow-log-only"
+        return candidate
+
+    def resolve_decoy_execution(self) -> str:
+        raw = (
+            self.decoy_execution
+            if isinstance(self.decoy_execution, str) and self.decoy_execution.strip()
+            else (os.getenv("OUBLIETTE_DECOY_EXECUTION", "") or os.getenv("DECOY_EXECUTION", ""))
+        )
+        candidate = raw.strip().lower() if raw else DEFAULT_DECOY_EXECUTION
+        if candidate not in VALID_DECOY_EXECUTIONS:
+            return DEFAULT_DECOY_EXECUTION
+        return candidate
+
+    def resolve_edge_max_shunt_rps(self) -> float:
+        if self.edge_max_shunt_rps is not None:
+            return float(self.edge_max_shunt_rps)
+        raw_env = os.getenv("EDGE_MAX_SHUNT_RPS", "").strip()
+        if raw_env:
+            try:
+                return float(raw_env)
+            except ValueError:
+                pass
+        return DEFAULT_EDGE_MAX_SHUNT_RPS
+
+    def resolve_protected_path_prefixes(self) -> Tuple[str, ...]:
+        env_raw = os.getenv("OUBLIETTE_PROTECTED_PATH_PREFIXES", "").strip()
+        if self.protected_path_prefixes != DEFAULT_PROTECTED_PATH_PREFIXES or not env_raw:
+            return tuple(self.protected_path_prefixes)
+        return tuple(p.strip() for p in env_raw.split(",") if p.strip()) or DEFAULT_PROTECTED_PATH_PREFIXES
+
+    def resolve_verified_crawler_networks(
+        self,
+    ) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
+        if self.verified_crawler_cidrs:
+            return _parse_cidr_networks(self.verified_crawler_cidrs)
+        return _parse_cidr_networks(os.getenv("VERIFIED_CRAWLER_CIDRS", ""))
+
+    def resolve_origin_url(self) -> str:
+        if isinstance(self.origin_url, str) and self.origin_url.strip():
+            return self.origin_url.strip()
+        return os.getenv("ORIGIN_URL", "").strip()
+
+    def resolve_cf_access_credentials(self) -> Tuple[str, str, bool]:
+        """Return (client_id, client_secret, is_incomplete_pair) using uppercase env vars only."""
+        client_id = (
+            self.cf_access_client_id.strip()
+            if isinstance(self.cf_access_client_id, str)
+            else os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+        )
+        client_secret = (
+            self.cf_access_client_secret.strip()
+            if isinstance(self.cf_access_client_secret, str)
+            else os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+        )
+        incomplete = bool(client_id) ^ bool(client_secret)
+        return client_id, client_secret, incomplete
+
+    def resolve_ingest_secret(self) -> str:
+        if isinstance(self.ingest_secret, str) and self.ingest_secret.strip():
+            return self.ingest_secret.strip()
+        return os.getenv("SISU_INGEST_SECRET", "").strip()
+
     def resolve_tenant_key(self, host: Optional[str] = None) -> str:
+        _ = host
         if self.tenant_key and self.tenant_key.strip():
             return self.tenant_key.strip()
         for env_name in ("SISU_TENANT_KEY", "OUBLIETTE_TENANT_KEY", "TENANT_KEY"):
             env_key = os.getenv(env_name, "").strip()
             if env_key:
                 return env_key
-        seed = self.resolve_host_seed(host)
-        return f"sisu_{_sha256_hex('sisu-tenant:' + seed)[:16]}"
+        return ""
 
     def resolve_sandbox_url(self) -> str:
         if self.sandbox_url is None or self.sandbox_url == DEFAULT_SANDBOX_URL:
@@ -407,14 +668,14 @@ class OublietteConfig:
         return self.sandbox_url.strip()
 
     def resolve_cursor_secret(self, host: Optional[str] = None) -> str:
+        _ = host
         if isinstance(self.cursor_secret, str) and self.cursor_secret.strip():
             return self.cursor_secret.strip()
         for env_name in ("SISU_CURSOR_SECRET", "OUBLIETTE_CURSOR_SECRET"):
             env_val = os.getenv(env_name, "").strip()
             if env_val:
                 return env_val
-        tenant_key = self.resolve_tenant_key(host)
-        return _sha256_hex("oubliette-cursor:" + tenant_key)
+        return _DEFAULT_CURSOR_SECRET
 
 
 def constant_time_secret_equals(provided: str, expected: str) -> bool:
@@ -577,12 +838,9 @@ def _resolve_sticky_state(
             )
         ).digest()
         if is_telemetry:
-            # Advance 1,500..15,000 ms (within 1,000..15,000 ms) for /telemetry windows
             delta_ms = 1_500 + (int.from_bytes(step_digest[:2], "big") % 13_501)
             next_ts_ms = decoded.ts_ms + delta_ms
         else:
-            # Subtract 15,000..45,000 ms (within 1,500..45,000 ms) so consecutive pages
-            # and all 2..5 items within each page never share identical timestamps
             delta_ms = 15_000 + (int.from_bytes(step_digest[:2], "big") % 30_001)
             next_ts_ms = max(1_000_000_000_000, decoded.ts_ms - delta_ms)
         return (
@@ -687,6 +945,38 @@ def _page_start_offset(session_id: str, page: int, clean_path: str) -> int:
     return offset
 
 
+def build_neutral_paginated_fallback(
+    request_path: str = "/",
+    secret: Optional[str] = None,
+    cursor: Optional[str] = None,
+    host: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a neutral O(1) paginated fallback payload for upstream errors or rate limits."""
+    _ = request_path
+    state, _ = _resolve_sticky_state(
+        cursor=cursor,
+        is_telemetry=False,
+        secret=secret,
+        host=host,
+    )
+    cursor_token = encode_sticky_cursor(
+        session_id=state.session_id,
+        schema_idx=state.schema_idx,
+        region=state.region,
+        page=state.page,
+        ts_ms=state.ts_ms,
+        secret=secret,
+    )
+    return {
+        "status": "ok",
+        "records": [],
+        "pagination": {
+            "next_page_token": cursor_token,
+            "has_more": False,
+        },
+    }
+
+
 def build_polymorphic_decoy_payload(
     request_path: str = "/",
     session_seed: Optional[str] = None,
@@ -727,7 +1017,6 @@ def build_polymorphic_decoy_payload(
         item_ts_digest = hashlib.sha256(
             f"ts:{state.session_id}:{state.page}:{idx}".encode("utf-8")
         ).digest()
-        # Step backward 1,100..2,699 ms per item (max 5 * 2,699 = 13,495 ms < 15,000 ms page step)
         item_delta_ms = 1_100 + (int.from_bytes(item_ts_digest[:2], "big") % 1_600)
         running_ts_ms = max(1_000_000_000_000, running_ts_ms - item_delta_ms)
         item_timestamps.append(_format_utc_iso_ms(running_ts_ms))
@@ -842,7 +1131,7 @@ def build_fallback_rgp_payload(
     host: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Backward-compatible entry point returning a polymorphic business-domain decoy payload."""
-    _ = shunt_reason  # Internal classification must never leak into external responses
+    _ = shunt_reason
     return build_polymorphic_decoy_payload(
         request_path=request_path,
         session_seed=session_seed,
@@ -1061,15 +1350,37 @@ def _strip_egress_oubliette_headers(
     ]
 
 
-def _make_egress_sanitizing_send(send: Send) -> Send:
-    """Wrap ASGI send to guarantee zero X-Oubliette-* headers leak on external egress."""
+def _make_egress_sanitizing_send(
+    send: Send,
+    cf_access_configured: bool = False,
+) -> Send:
+    """Wrap ASGI send to strip X-Oubliette-* headers and detect CF Access rejections."""
 
     async def sanitized_send(message: Message) -> None:
         if message.get("type") == "http.response.start":
+            status = int(message.get("status", 200))
+            raw_headers = list(message.get("headers", []))
+            if status in (301, 302, 303, 307, 308):
+                loc = _get_header_value(raw_headers, b"location") or ""
+                loc_host = _normalize_host_seed(urlsplit(loc).netloc)
+                if loc_host == "cloudflareaccess.com" or loc_host.endswith(".cloudflareaccess.com"):
+                    _warn_once(
+                        "oubliette_cf_access_redirect",
+                        "oubliette_cf_access_redirect",
+                        status=status,
+                        location_host=loc_host,
+                        message="Origin redirected to Cloudflare Access login; verify CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.",
+                    )
+            elif status in (401, 403) and cf_access_configured:
+                _warn_once(
+                    f"oubliette_cf_access_status_{status}",
+                    "oubliette_cf_access_rejected",
+                    status=status,
+                    message=f"Origin returned HTTP {status} with Cloudflare Access configured.",
+                )
+
             updated = dict(message)
-            updated["headers"] = _strip_egress_oubliette_headers(
-                message.get("headers", [])
-            )
+            updated["headers"] = _strip_egress_oubliette_headers(raw_headers)
             await send(updated)
             return
         await send(message)
@@ -1179,8 +1490,41 @@ def _extract_cursor_from_query_bytes(query_bytes: bytes) -> Optional[str]:
     return None
 
 
+async def _post_signed_telemetry(
+    ingest_url: str,
+    tenant_id: str,
+    ingest_secret: str,
+    event_payload: Dict[str, Any],
+    timeout_seconds: float,
+) -> None:
+    try:
+        body_bytes = json.dumps(
+            event_payload, allow_nan=False, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        body_sha256 = hashlib.sha256(body_bytes).hexdigest()
+        signing_input = f"{timestamp}.{nonce}.{body_sha256}".encode("utf-8")
+        signature = hmac.new(
+            ingest_secret.encode("utf-8"), signing_input, hashlib.sha256
+        ).hexdigest()
+        headers = {
+            "content-type": "application/json",
+            "x-sisu-tenant-id": tenant_id,
+            "x-sisu-timestamp": timestamp,
+            "x-sisu-nonce": nonce,
+            "x-sisu-signature": signature,
+        }
+        async with httpx.AsyncClient(
+            timeout=min(float(timeout_seconds), 2.5), follow_redirects=False
+        ) as client:
+            await client.post(ingest_url, headers=headers, content=body_bytes)
+    except Exception:
+        return
+
+
 class OublietteDefangMiddleware:
-    """Drop-in FastAPI/Starlette ASGI middleware enforcing SiSu Oubliette defensive invariants."""
+    """Drop-in ASGI middleware (FastAPI, Starlette, Litestar, Django ASGI) for SiSu Oubliette."""
 
     def __init__(
         self,
@@ -1206,6 +1550,125 @@ class OublietteDefangMiddleware:
             FRAGMENT_LURE_PREFIX,
         )
         self._auth_401_paths: Tuple[str, ...] = tuple(self.config.auth_401_paths)
+        self._shunt_limiter = _ShuntTokenBucket(self.config.resolve_edge_max_shunt_rps())
+
+    def _attach_cf_access_headers_if_verified(
+        self,
+        headers: List[Tuple[bytes, bytes]],
+        request_host: Optional[str],
+    ) -> bool:
+        cf_id, cf_secret, incomplete = self.config.resolve_cf_access_credentials()
+        if incomplete:
+            _warn_once(
+                "oubliette_cf_access_incomplete_pair",
+                "oubliette_cf_access_incomplete_pair",
+                message="Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be non-empty; skipping attachment.",
+            )
+            return False
+        if not cf_id or not cf_secret:
+            return False
+
+        origin_url = self.config.resolve_origin_url()
+        if not origin_url:
+            return False
+        origin_host = _normalize_host_seed(urlsplit(origin_url).netloc)
+        req_host = _normalize_host_seed(request_host)
+        if not origin_host or not req_host:
+            return False
+        if not hmac.compare_digest(origin_host.encode("utf-8"), req_host.encode("utf-8")):
+            return False
+
+        filtered = [
+            (n, v)
+            for n, v in headers
+            if n.lower() not in (b"cf-access-client-id", b"cf-access-client-secret")
+        ]
+        headers[:] = filtered
+        headers.append((b"cf-access-client-id", cf_id.encode("latin-1")))
+        headers.append((b"cf-access-client-secret", cf_secret.encode("latin-1")))
+        return True
+
+    def _schedule_telemetry(
+        self,
+        scope: Scope,
+        headers: Sequence[Tuple[bytes, bytes]],
+        mode: str,
+        action: str,
+        reason: str,
+        decoy_execution: str,
+    ) -> None:
+        sandbox_base = self.config.resolve_sandbox_url().rstrip("/")
+        tenant_id = self.config.resolve_tenant_key()
+        ingest_secret = self.config.resolve_ingest_secret()
+        if not sandbox_base or not tenant_id or not ingest_secret:
+            return
+
+        event = scrub_telemetry_event(
+            method=str(scope.get("method", "GET")),
+            path=str(scope.get("path", "/")),
+            query_bytes=bytes(scope.get("query_string", b"")),
+            headers=headers,
+            client_ip=_extract_client_ip(scope, headers),
+            host=_get_header_value(headers, b"host") or "",
+            mode=mode,
+            action=action,
+            reason=reason,
+            decoy_execution=decoy_execution,
+        )
+        ingest_url = f"{sandbox_base}/api/v1/ingest/events"
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            _post_signed_telemetry(
+                ingest_url=ingest_url,
+                tenant_id=tenant_id,
+                ingest_secret=ingest_secret,
+                event_payload=event,
+                timeout_seconds=self.config.sandbox_timeout_seconds,
+            )
+        )
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+    def _evaluate_auth(
+        self,
+        sanitized_headers: Sequence[Tuple[bytes, bytes]],
+        request_host: Optional[str],
+    ) -> Tuple[bool, Optional[str], str]:
+        """Evaluate Bearer token or Cf-Access-Jwt-Assertion.
+
+        Returns (is_authorized, failure_reason, failure_kind) where failure_kind is
+        'missing', 'invalid', or 'ok'.
+        """
+        auth_header = _get_header_value(sanitized_headers, b"authorization")
+        if auth_header:
+            provided_token = _extract_bearer_token(auth_header)
+            if not provided_token:
+                return False, "malformed_authorization", "invalid"
+            authorized_tokens = self.config.resolve_authorized_tokens(host=request_host)
+            if not constant_time_secret_in(provided_token, authorized_tokens):
+                return False, "invalid_bearer_token", "invalid"
+            if self.config.expected_tenant_key:
+                provided_tenant = _get_header_value(sanitized_headers, b"x-sisu-tenant-key")
+                if provided_tenant is None:
+                    provided_tenant = _get_header_value(sanitized_headers, b"x-2kket-tenant-key") or ""
+                if not constant_time_secret_equals(provided_tenant, self.config.expected_tenant_key):
+                    return False, "invalid_tenant_key", "tenant_mismatch"
+            return True, None, "ok"
+
+        cf_jwt = _get_header_value(sanitized_headers, b"cf-access-jwt-assertion")
+        if cf_jwt is not None:
+            jwt_ok, jwt_reason = _verify_cf_access_jwt_structure(
+                cf_jwt,
+                required_aud=self.config.cf_access_required_aud,
+            )
+            if not jwt_ok:
+                return False, jwt_reason, "invalid"
+            return True, None, "ok"
+
+        return False, "missing_authorization", "missing"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
@@ -1216,93 +1679,131 @@ class OublietteDefangMiddleware:
         sanitized_headers, spoofed_detected = _strip_oubliette_headers(scope.get("headers", []))
         sanitized_scope: Scope = dict(scope)
         sanitized_scope["headers"] = sanitized_headers
-        egress_send = _make_egress_sanitizing_send(send)
 
         request_path = str(scope.get("path", "/"))
         request_host = _get_header_value(sanitized_headers, b"host")
+        cf_attached = self._attach_cf_access_headers_if_verified(sanitized_headers, request_host)
+        cf_id, cf_secret, _ = self.config.resolve_cf_access_credentials()
+        egress_send = _make_egress_sanitizing_send(
+            send,
+            cf_access_configured=cf_attached or bool(cf_id and cf_secret),
+        )
 
-        # 2. Spoofed X-Oubliette-* headers are ALWAYS silently shunted
+        effective_mode = self.config.resolve_mode()
+        decoy_execution = self.config.resolve_decoy_execution()
+
+        # 2. Shadow-log-only mode: observe & emit scrubbed telemetry, never block or shunt
+        if effective_mode == "shadow-log-only":
+            if spoofed_detected:
+                self._schedule_telemetry(
+                    sanitized_scope,
+                    sanitized_headers,
+                    effective_mode,
+                    "shadow_would_shunt",
+                    "spoofed_oubliette_header",
+                    decoy_execution,
+                )
+            elif not _matches_path_prefix(request_path, self._pass_through_paths):
+                is_auth, fail_reason, _ = self._evaluate_auth(sanitized_headers, request_host)
+                if not is_auth and fail_reason:
+                    self._schedule_telemetry(
+                        sanitized_scope,
+                        sanitized_headers,
+                        effective_mode,
+                        "shadow_would_shunt",
+                        fail_reason,
+                        decoy_execution,
+                    )
+            await self.app(sanitized_scope, receive, egress_send)
+            return
+
+        # 3. Spoofed X-Oubliette-* headers are ALWAYS silently shunted
         if spoofed_detected:
-            self.config._maybe_log_auto_keys(host=request_host)
-            await self._shunt_to_sandbox(
+            await self._shunt_request(
                 sanitized_scope,
                 receive,
                 egress_send,
                 "spoofed_oubliette_header",
+                mode=effective_mode,
+                decoy_execution=decoy_execution,
             )
             return
 
-        # 3. Allow pass-through and legacy exempt paths after header sanitization
+        # 4. Allow pass-through and legacy exempt paths after header sanitization
         if _matches_path_prefix(request_path, self._pass_through_paths):
             await self.app(sanitized_scope, receive, egress_send)
             return
-
-        self.config._maybe_log_auto_keys(host=request_host)
 
         is_lure = _matches_path_prefix(request_path, self._lure_paths)
         is_decoy_route = _is_dashboard_path(request_path) or _is_telemetry_path(request_path)
         is_shunt_route = is_lure or is_decoy_route
         is_auth_401_path = _matches_path_prefix(request_path, self._auth_401_paths)
 
-        # 4. Constant-time Bearer token (and optional tenant key) verification
-        auth_header = _get_header_value(sanitized_headers, b"authorization")
-        if not auth_header:
-            if is_auth_401_path and not is_shunt_route:
-                await _send_json_401(egress_send)
+        # 5. Web-selective mode filtering
+        if effective_mode == "web-selective":
+            crawler_nets = self.config.resolve_verified_crawler_networks()
+            if crawler_nets and _ip_in_networks(
+                _extract_client_ip(sanitized_scope, sanitized_headers),
+                crawler_nets,
+            ):
+                await self.app(sanitized_scope, receive, egress_send)
                 return
-            await self._shunt_to_sandbox(
+
+            protected_prefixes = self.config.resolve_protected_path_prefixes()
+            is_protected = _matches_path_prefix(request_path, protected_prefixes)
+            if not is_protected and not is_lure:
+                if _is_html_navigation(sanitized_headers):
+                    if not self.config.shunt_html_navigation:
+                        await self.app(sanitized_scope, receive, egress_send)
+                        return
+                elif not self.config.shunt_html_navigation:
+                    await self.app(sanitized_scope, receive, egress_send)
+                    return
+
+        # 6. Constant-time Bearer token / Cf-Access-Jwt-Assertion verification
+        is_authorized, fail_reason, fail_kind = self._evaluate_auth(sanitized_headers, request_host)
+        if not is_authorized:
+            if fail_kind == "invalid":
+                if not is_shunt_route and (self.config.auth_401_on_expired or is_auth_401_path):
+                    self._schedule_telemetry(
+                        sanitized_scope,
+                        sanitized_headers,
+                        effective_mode,
+                        "auth_401",
+                        fail_reason or "invalid_token",
+                        decoy_execution,
+                    )
+                    await _send_json_401(egress_send)
+                    return
+            elif fail_kind == "missing":
+                if is_auth_401_path and not is_shunt_route:
+                    self._schedule_telemetry(
+                        sanitized_scope,
+                        sanitized_headers,
+                        effective_mode,
+                        "auth_401",
+                        "missing_authorization",
+                        decoy_execution,
+                    )
+                    await _send_json_401(egress_send)
+                    return
+
+            await self._shunt_request(
                 sanitized_scope,
                 receive,
                 egress_send,
-                "missing_authorization",
+                fail_reason or "missing_authorization",
+                mode=effective_mode,
+                decoy_execution=decoy_execution,
             )
             return
 
-        provided_token = _extract_bearer_token(auth_header)
-        if not provided_token:
-            if not is_shunt_route and (self.config.auth_401_on_expired or is_auth_401_path):
-                await _send_json_401(egress_send)
-                return
-            await self._shunt_to_sandbox(
-                sanitized_scope,
-                receive,
-                egress_send,
-                "malformed_authorization",
-            )
-            return
-
-        authorized_tokens = self.config.resolve_authorized_tokens(host=request_host)
-        if not constant_time_secret_in(provided_token, authorized_tokens):
-            if not is_shunt_route and (self.config.auth_401_on_expired or is_auth_401_path):
-                await _send_json_401(egress_send)
-                return
-            await self._shunt_to_sandbox(
-                sanitized_scope,
-                receive,
-                egress_send,
-                "invalid_bearer_token",
-            )
-            return
-
-        if self.config.expected_tenant_key:
-            provided_tenant = _get_header_value(sanitized_headers, b"x-sisu-tenant-key")
-            if provided_tenant is None:
-                provided_tenant = _get_header_value(sanitized_headers, b"x-2kket-tenant-key") or ""
-            if not constant_time_secret_equals(provided_tenant, self.config.expected_tenant_key):
-                await self._shunt_to_sandbox(
-                    sanitized_scope,
-                    receive,
-                    egress_send,
-                    "invalid_tenant_key",
-                )
-                return
-
-        # 5. Authorized: attach X-Oubliette-Layer: Layer-0-Production internally on scope;
+        # 7. Authorized: attach X-Oubliette-Layer: Layer-0-Production internally on scope;
         # egress_send strips all X-Oubliette-* headers from the external HTTP response.
         sanitized_headers.append((b"x-oubliette-layer", PRODUCTION_LAYER_VALUE))
         await self.app(sanitized_scope, receive, egress_send)
 
-    async def _send_route_shaped_fallback(
+    async def _send_route_shaped_decoy(
         self,
         send: Send,
         request_path: str,
@@ -1310,6 +1811,7 @@ class OublietteDefangMiddleware:
         shunt_reason: str,
         host: Optional[str] = None,
         key_host: Optional[str] = None,
+        neutral_only: bool = False,
     ) -> None:
         incoming_cursor = _extract_cursor_from_query_bytes(query_bytes)
         cursor_secret = self.config.resolve_cursor_secret(
@@ -1342,26 +1844,34 @@ class OublietteDefangMiddleware:
             await _send_json_200(send, telemetry_payload, extra_headers=op_headers)
             return
 
-        payload = build_fallback_rgp_payload(
-            shunt_reason=shunt_reason,
-            request_path=request_path,
-            cursor=incoming_cursor,
-            secret=cursor_secret,
-            host=host,
-        )
+        if neutral_only:
+            payload = build_neutral_paginated_fallback(
+                request_path=request_path,
+                cursor=incoming_cursor,
+                secret=cursor_secret,
+                host=host,
+            )
+        else:
+            payload = build_fallback_rgp_payload(
+                shunt_reason=shunt_reason,
+                request_path=request_path,
+                cursor=incoming_cursor,
+                secret=cursor_secret,
+                host=host,
+            )
         await _send_json_200(send, payload, extra_headers=op_headers)
 
-    async def _shunt_to_sandbox(
+    async def _shunt_request(
         self,
         sanitized_scope: Scope,
         receive: Receive,
         send: Send,
         shunt_reason: str,
+        mode: str = DEFAULT_MODE,
+        decoy_execution: str = DEFAULT_DECOY_EXECUTION,
     ) -> None:
         request_path = str(sanitized_scope.get("path", "/"))
         query_bytes = bytes(sanitized_scope.get("query_string", b""))
-        sandbox_base = self.config.resolve_sandbox_url()
-
         scope_headers = sanitized_scope.get("headers", [])
         request_host = _get_header_value(scope_headers, b"host") or ""
         effective_host = (
@@ -1369,14 +1879,37 @@ class OublietteDefangMiddleware:
             or request_host
         ).split(",")[0].strip()
 
-        if not sandbox_base:
-            await self._send_route_shaped_fallback(
+        if not self._shunt_limiter.allow():
+            await self._send_route_shaped_decoy(
                 send=send,
                 request_path=request_path,
                 query_bytes=query_bytes,
                 shunt_reason=shunt_reason,
                 host=effective_host,
                 key_host=request_host,
+                neutral_only=True,
+            )
+            return
+
+        self._schedule_telemetry(
+            sanitized_scope,
+            scope_headers,
+            mode,
+            "shunt",
+            shunt_reason,
+            decoy_execution,
+        )
+
+        sandbox_base = self.config.resolve_sandbox_url()
+        if decoy_execution != "remote" or not sandbox_base:
+            await self._send_route_shaped_decoy(
+                send=send,
+                request_path=request_path,
+                query_bytes=query_bytes,
+                shunt_reason=shunt_reason,
+                host=effective_host,
+                key_host=request_host,
+                neutral_only=False,
             )
             return
 
@@ -1391,7 +1924,10 @@ class OublietteDefangMiddleware:
             if key_lower == "host":
                 original_host = decoded_value
                 continue
-            if key_lower in ("content-length", "authorization"):
+            if (
+                key_lower in ("content-length", "authorization", "cf-access-jwt-assertion")
+                or key_lower.startswith("cf-access-client-")
+            ):
                 continue
             forward_headers[key_lower] = decoded_value
         if "x-forwarded-host" not in forward_headers and original_host:
@@ -1425,25 +1961,27 @@ class OublietteDefangMiddleware:
                     content=body if body else None,
                 )
         except Exception:
-            await self._send_route_shaped_fallback(
+            await self._send_route_shaped_decoy(
                 send=send,
                 request_path=request_path,
                 query_bytes=query_bytes,
                 shunt_reason=shunt_reason,
                 host=effective_host,
                 key_host=request_host,
+                neutral_only=True,
             )
             return
 
-        # Silent Shunt Invariant: suppress any non-200 sandbox response into a 200 OK route-shaped decoy
+        # Silent Shunt Invariant: suppress any non-200 sandbox response into a 200 OK fallback
         if sandbox_resp.status_code != 200:
-            await self._send_route_shaped_fallback(
+            await self._send_route_shaped_decoy(
                 send=send,
                 request_path=request_path,
                 query_bytes=query_bytes,
                 shunt_reason=shunt_reason,
                 host=effective_host,
                 key_host=request_host,
+                neutral_only=True,
             )
             return
 
